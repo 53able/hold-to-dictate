@@ -97,3 +97,7 @@ jq -s '[.[].releaseToOutputMs] | sort | {p50: .[length*0.5|floor], p95: .[length
 - 1 文字だけの訂正は前後の文字を足して 4 文字で登録する（「は→が」が全文に効かないようにするため）。変更が 60% を超える書き直しは学習しない。
 - 保存先は `~/Library/Application Support/VoiceInput/dictionary.json`。手で編集でき、メニューを開くたびに読み直す。JSON が壊れている間は上書きしない。
 - 辞書にはあなたが確認した断片だけが入る。認識本文は保存しない。
+
+## ライセンス
+
+[MIT License](LICENSE)。依存ライブラリ（WhisperKit など）は、それぞれのライセンスに従う。
