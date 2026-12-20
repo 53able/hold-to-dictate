@@ -30,11 +30,12 @@ public final class DictationPipeline {
 
     private let recorder: AudioRecording
     private let transcriber: Transcriber
-    private let cleaner: Cleaner
+    /// Replaceable at runtime (cleanup mode changes from the menu).
+    public var cleaner: Cleaner
     private let inserter: TextInserter
     private let metrics: MetricsSink
     private let language: String?
-    private let cleanerTimeout: TimeInterval
+    public var cleanerTimeout: TimeInterval
     private let transcriptionTimeout: TimeInterval
     private let transcriptionTimeoutPerAudioSecond: TimeInterval
     private let insertTimeout: TimeInterval

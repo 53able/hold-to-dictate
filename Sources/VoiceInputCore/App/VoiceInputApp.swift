@@ -16,8 +16,6 @@ public enum VoiceInputApp {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private static let cleanupDefaultsKey = "cleanupEnabled"
-
     private let permissions = PermissionManager()
     private let hotkey = HotkeyMonitor()
     private let transcriber = WhisperKitTranscriber()
@@ -29,7 +27,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let menu = NSMenu()
     private let stateItem = NSMenuItem()
     private let notificationItem = NSMenuItem()
-    private let cleanupItem = NSMenuItem()
+    private var cleanupItems: [CleanupMode: NSMenuItem] = [:]
+    private var cleanupMode = CleanupMode.load()
     private var permissionItems: [PermissionKind: NSMenuItem] = [:]
 
     private var modelReady = false
@@ -41,15 +40,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var bannerClearTask: Task<Void, Never>?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        UserDefaults.standard.register(defaults: [Self.cleanupDefaultsKey: true])
-
         pipeline = DictationPipeline(
             recorder: Recorder(),
             transcriber: transcriber,
-            cleaner: LocalCleaner(),
+            cleaner: cleanupMode.makeCleaner(),
             inserter: PasteInserter(),
             metrics: Metrics(fileURL: metricsURL),
-            isCleanupEnabled: UserDefaults.standard.bool(forKey: Self.cleanupDefaultsKey),
+            isCleanupEnabled: cleanupMode != .off,
+            cleanerTimeout: cleanupMode.pipelineTimeout,
             startBlocker: { [weak self] in self?.recordingBlocker() },
             notify: { [weak self] message in self?.showNotice(message) }
         )
@@ -59,14 +57,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self else { return }
             // Recording + transcription take long enough to overlap the model warm-up, so the
             // cleanup step starts warm even after the app was idle.
-            if event == .pressed, self.pipeline.isCleanupEnabled { LocalCleaner.prewarm() }
+            if event == .pressed, let style = self.cleanupMode.cleanerStyle { LocalCleaner.prewarm(style: style) }
             self.pipeline.handle(event)
         }
 
         buildStatusItem()
         refreshAll()
         startPermissionPolling()
-        LocalCleaner.prewarm()
+        if let style = cleanupMode.cleanerStyle { LocalCleaner.prewarm(style: style) }
         loadModel()
     }
 
@@ -118,10 +116,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         menu.addItem(.separator())
 
-        cleanupItem.title = "整形 (cleanup)"
-        cleanupItem.action = #selector(toggleCleanup)
-        cleanupItem.target = self
-        menu.addItem(cleanupItem)
+        let cleanupParent = NSMenuItem(title: "整形", action: nil, keyEquivalent: "")
+        let cleanupMenu = NSMenu()
+        for mode in CleanupMode.allCases {
+            let item = NSMenuItem(title: mode.menuTitle, action: #selector(cleanupModeSelected(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = mode.rawValue
+            cleanupItems[mode] = item
+            cleanupMenu.addItem(item)
+        }
+        cleanupParent.submenu = cleanupMenu
+        menu.addItem(cleanupParent)
 
         let logItem = NSMenuItem(title: "メトリクスログを開く", action: #selector(revealMetrics), keyEquivalent: "")
         logItem.target = self
@@ -156,7 +161,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func refreshStatus() {
-        cleanupItem.state = pipeline.isCleanupEnabled ? .on : .off
+        for (mode, item) in cleanupItems { item.state = mode == cleanupMode ? .on : .off }
 
         let symbol: String
         var tint: NSColor?
@@ -296,9 +301,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func toggleCleanup() {
-        pipeline.isCleanupEnabled.toggle()
-        UserDefaults.standard.set(pipeline.isCleanupEnabled, forKey: Self.cleanupDefaultsKey)
+    @objc private func cleanupModeSelected(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let mode = CleanupMode(rawValue: raw) else { return }
+        cleanupMode = mode
+        mode.save()
+        pipeline.isCleanupEnabled = mode != .off
+        pipeline.cleaner = mode.makeCleaner()
+        pipeline.cleanerTimeout = mode.pipelineTimeout
+        if let style = mode.cleanerStyle { LocalCleaner.prewarm(style: style) }
         refreshStatus()
     }
 
