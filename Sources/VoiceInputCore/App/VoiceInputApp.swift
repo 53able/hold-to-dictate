@@ -46,7 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pipeline = DictationPipeline(
             recorder: Recorder(),
             transcriber: transcriber,
-            cleaner: RuleCleaner(),
+            cleaner: LocalCleaner(),
             inserter: PasteInserter(),
             metrics: Metrics(fileURL: metricsURL),
             isCleanupEnabled: UserDefaults.standard.bool(forKey: Self.cleanupDefaultsKey),
@@ -55,11 +55,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
         pipeline.onStateChange = { [weak self] _ in self?.refreshStatus() }
 
-        hotkey.onEvent = { [weak self] event in self?.pipeline.handle(event) }
+        hotkey.onEvent = { [weak self] event in
+            guard let self else { return }
+            // Recording + transcription take long enough to overlap the model warm-up, so the
+            // cleanup step starts warm even after the app was idle.
+            if event == .pressed, self.pipeline.isCleanupEnabled { LocalCleaner.prewarm() }
+            self.pipeline.handle(event)
+        }
 
         buildStatusItem()
         refreshAll()
         startPermissionPolling()
+        LocalCleaner.prewarm()
         loadModel()
     }
 

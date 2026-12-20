@@ -299,4 +299,30 @@ final class DictationPipelineTests: XCTestCase {
         XCTAssertEqual(pipeline.effectiveTranscriptionTimeout(forAudioSeconds: 120), 75.0, accuracy: 1e-9)
         XCTAssertEqual(pipeline.effectiveTranscriptionTimeout(forAudioSeconds: -5), 15.0, accuracy: 1e-9)
     }
+
+    // MARK: - F5: LocalCleaner timeout falls back to rule-cleaned text, not raw
+
+    func testSlowModelFallsBackToRuleCleanedTextNotRaw() async throws {
+        let raw = "えーと今日は晴れです"
+        let ruleCleaned = try await RuleCleaner().clean(raw)
+        XCTAssertNotEqual(ruleCleaned, raw, "precondition: rules must change this input")
+
+        let slowModel: LocalCleaner.Refiner = { _ in
+            await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) { c.resume() }
+            }
+            return "never"
+        }
+        let cleaner = LocalCleaner(timeout: 0.05, refiner: slowModel)
+        let pipeline = DictationPipeline(
+            recorder: recorder, transcriber: transcriber, cleaner: cleaner, inserter: inserter,
+            metrics: metrics, cleanerTimeout: 1.0, notify: { [unowned self] in self.notices.append($0) })
+
+        let start = Date()
+        await dictate(pipeline)
+
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1.0)
+        XCTAssertEqual(inserter.inserted, [ruleCleaned])
+        XCTAssertEqual(metrics.records.first?.cleanerFellBack, false)
+    }
 }
