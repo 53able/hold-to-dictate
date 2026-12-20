@@ -79,4 +79,27 @@ final class WhisperPostProcessTests: XCTestCase {
             XCTAssertFalse(WhisperKitTranscriber.isKnownHallucination(phrase), phrase)
         }
     }
+
+    // MARK: - Frame-level silence gate
+
+    func testQuietSpeechInsideLongSilentHoldIsNotSilent() {
+        // 30 s hold, 1 s of quiet speech at RMS 0.01: whole-clip RMS is ~0.0018 (< 0.002),
+        // but the speech frames are clearly above the threshold.
+        var samples = [Float](repeating: 0, count: 16_000 * 30)
+        for i in 0..<16_000 { samples[16_000 * 10 + i] = i % 2 == 0 ? 0.01 : -0.01 }
+        XCTAssertLessThan(WhisperKitTranscriber.rms(samples), WhisperKitTranscriber.silenceRMSThreshold)
+        XCTAssertFalse(WhisperKitTranscriber.isSilent(samples))
+    }
+
+    func testSingleClickIsStillSilent() {
+        var samples = [Float](repeating: 0, count: 16_000)
+        for i in 0..<WhisperKitTranscriber.frameLength { samples[4_000 + i] = 0.5 }  // one loud frame
+        XCTAssertTrue(WhisperKitTranscriber.isSilent(samples))
+    }
+
+    func testPartialTrailingFrameIsHandled() {
+        let samples = [Float](repeating: 0.05, count: WhisperKitTranscriber.frameLength * 3 + 7)
+        XCTAssertFalse(WhisperKitTranscriber.isSilent(samples))
+        XCTAssertTrue(WhisperKitTranscriber.isSilent([]))
+    }
 }

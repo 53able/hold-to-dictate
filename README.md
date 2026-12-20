@@ -42,7 +42,8 @@ open build/VoiceInput.app
 
 - `releaseToOutputMs`: キーを離してから貼り付け完了まで
 - `recordStopToTranscribedMs` / `cleanupMs` / `insertMs`: 段階別の所要時間
-- `outcome`: `pasted` / `leftOnClipboard:<理由>` / `error:<メッセージ>`
+
+  - `empty`: 音声が検出されなかった（無音・雑音）。貼り付け成功率の分母には含めない。
 - `cleanerUsed` / `cleanerFellBack`: 整形の使用有無と原文へのフォールバック有無
 
 集計例（p50 / p95）:
@@ -60,7 +61,7 @@ jq -s '[.[].releaseToOutputMs] | sort | {p50: .[length*0.5|floor], p95: .[length
 
 1. 対象アプリ（TextEdit・Slack・Chrome の入力欄・ターミナル・VS Code）を用意する。
 2. 各アプリで日本語の短文を発話し、貼り付けられたかを目視する。合計 20 件以上行う。
-3. `metrics.jsonl` の `outcome == "pasted"` の割合を集計し、目視結果と一致することを確認する。
+3. `metrics.jsonl` の `outcome == "pasted"` の割合（`empty` を除く）を集計し、目視結果と一致することを確認する。
 
 ### 基準 2: 遅延（整形なし/あり別に p50 1.5 秒以下、p95 3 秒以下）
 

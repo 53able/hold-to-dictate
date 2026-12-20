@@ -201,14 +201,15 @@ final class DictationPipelineTests: XCTestCase {
         XCTAssertEqual(pipeline.state, .idle)
     }
 
-    func testEmptyTranscriptIsIgnoredSilently() async {
+    func testEmptyTranscriptIsLoggedAsEmptyAndNotified() async {
         transcriber.result = .success("  ")
         let pipeline = makePipeline()
         await dictate(pipeline)
 
         XCTAssertTrue(inserter.inserted.isEmpty)
-        XCTAssertTrue(metrics.records.isEmpty)
-        XCTAssertTrue(notices.isEmpty)
+        XCTAssertEqual(metrics.records.map(\.outcome), ["empty"])
+        XCTAssertEqual(notices, ["音声が検出されませんでした"])
+        XCTAssertEqual(pipeline.state, .idle)
     }
 
     func testLeftOnClipboardNotifiesAndRecordsReason() async {

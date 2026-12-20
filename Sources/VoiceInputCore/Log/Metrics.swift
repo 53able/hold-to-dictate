@@ -5,6 +5,8 @@ public struct MetricsSummary: Sendable {
     public var p95ReleaseToOutputMs: Double?
     public var pasteSuccessRate: Double
     public var count: Int
+    /// Dictations where nothing was recognized (silence/noise). Not counted as paste failures.
+    public var emptyCount: Int
 }
 
 /// Append-only JSONL log of dictation metrics.
@@ -45,11 +47,14 @@ public final class Metrics: @unchecked Sendable {
     public static func summarize(_ ms: [DictationMetric]) -> MetricsSummary {
         let latencies = ms.compactMap(\.releaseToOutputMs).sorted()
         let pasted = ms.filter { $0.outcome == "pasted" }.count
+        let empty = ms.filter { $0.outcome == "empty" }.count
+        let attempts = ms.count - empty
         return MetricsSummary(
             p50ReleaseToOutputMs: nearestRank(latencies, percentile: 50),
             p95ReleaseToOutputMs: nearestRank(latencies, percentile: 95),
-            pasteSuccessRate: ms.isEmpty ? 0 : Double(pasted) / Double(ms.count),
-            count: ms.count)
+            pasteSuccessRate: attempts == 0 ? 0 : Double(pasted) / Double(attempts),
+            count: ms.count,
+            emptyCount: empty)
     }
 
     public static func load(from url: URL) -> [DictationMetric] {

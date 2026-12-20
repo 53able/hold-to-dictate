@@ -96,4 +96,13 @@ final class MetricsTests: XCTestCase {
         metrics.record(metric(6)); metrics.flush()
         XCTAssertEqual(Metrics.load(from: url).count, 2)
     }
+
+    func testEmptyDictationsAreNotCountedAsPasteFailures() {
+        let ms = [DictationMetric(outcome: "pasted"), DictationMetric(outcome: "empty"), DictationMetric(outcome: "empty")]
+        let s = Metrics.summarize(ms)
+        XCTAssertEqual(s.pasteSuccessRate, 1.0)
+        XCTAssertEqual(s.emptyCount, 2)
+        XCTAssertEqual(s.count, 3)
+        XCTAssertEqual(Metrics.summarize([DictationMetric(outcome: "empty")]).pasteSuccessRate, 0)
+    }
 }

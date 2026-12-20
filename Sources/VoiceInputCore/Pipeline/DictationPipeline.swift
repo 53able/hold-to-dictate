@@ -155,8 +155,15 @@ public final class DictationPipeline {
         metric.recordStopToTranscribedMs = Self.elapsedMs(since: releasedAt)
 
         let transcript = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Silence / noise: nothing to insert and nothing worth logging.
-        guard !transcript.isEmpty else { return }
+        // Silence / noise: nothing to insert. Still logged (outcome "empty") and shown, so the user
+        // can tell "nothing was heard" from "the app did nothing".
+        guard !transcript.isEmpty else {
+            metric.releaseToOutputMs = Self.elapsedMs(since: releasedAt)
+            metric.outcome = "empty"
+            metrics.record(metric)
+            notify("音声が検出されませんでした")
+            return
+        }
 
         var text = transcript
         if isCleanupEnabled {
