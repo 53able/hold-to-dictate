@@ -1,0 +1,326 @@
+import AppKit
+
+/// Menu-bar entry point. `Sources/VoiceInput/main.swift` calls `VoiceInputApp.run()`.
+public enum VoiceInputApp {
+    public static func run() {
+        MainActor.assumeIsolated {
+            let app = NSApplication.shared
+            app.setActivationPolicy(.accessory)
+            // NSApplication.delegate is weak: keep the delegate alive for the whole run loop.
+            let delegate = AppDelegate()
+            app.delegate = delegate
+            withExtendedLifetime(delegate) { app.run() }
+        }
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private static let cleanupDefaultsKey = "cleanupEnabled"
+
+    private let permissions = PermissionManager()
+    private let hotkey = HotkeyMonitor()
+    private let transcriber = WhisperKitTranscriber()
+    private let metricsURL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Logs/VoiceInput/metrics.jsonl")
+
+    private var pipeline: DictationPipeline!
+    private var statusItem: NSStatusItem!
+    private let menu = NSMenu()
+    private let stateItem = NSMenuItem()
+    private let notificationItem = NSMenuItem()
+    private let cleanupItem = NSMenuItem()
+    private var permissionItems: [PermissionKind: NSMenuItem] = [:]
+
+    private var modelReady = false
+    private var modelError: String?
+    private var modelLoading = false
+    private var hotkeyRunning = false
+    private var hotkeyError: String?
+    private var pollTimer: Timer?
+    private var bannerClearTask: Task<Void, Never>?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        UserDefaults.standard.register(defaults: [Self.cleanupDefaultsKey: true])
+
+        pipeline = DictationPipeline(
+            recorder: Recorder(),
+            transcriber: transcriber,
+            cleaner: RuleCleaner(),
+            inserter: PasteInserter(),
+            metrics: Metrics(fileURL: metricsURL),
+            isCleanupEnabled: UserDefaults.standard.bool(forKey: Self.cleanupDefaultsKey),
+            startBlocker: { [weak self] in self?.recordingBlocker() },
+            notify: { [weak self] message in self?.showNotice(message) }
+        )
+        pipeline.onStateChange = { [weak self] _ in self?.refreshStatus() }
+
+        hotkey.onEvent = { [weak self] event in self?.pipeline.handle(event) }
+
+        buildStatusItem()
+        refreshAll()
+        startPermissionPolling()
+        loadModel()
+    }
+
+    private func loadModel() {
+        guard !modelLoading else { return }
+        modelLoading = true
+        modelError = nil
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.transcriber.prepare()
+                self.modelReady = true
+            } catch {
+                self.modelError = (error as? LocalizedError)?.errorDescription ?? "\(error)"
+                self.showNotice("モデルの読み込みに失敗しました: \(self.modelError ?? "")")
+            }
+            self.modelLoading = false
+            self.refreshStatus()
+        }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        refreshAll()
+        tryStartHotkey()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        hotkey.stop()
+    }
+
+    // MARK: - Menu construction
+
+    private func buildStatusItem() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+
+        menu.delegate = self
+        menu.autoenablesItems = false
+
+        stateItem.isEnabled = false
+        menu.addItem(stateItem)
+        menu.addItem(.separator())
+
+        for kind in PermissionKind.allCases {
+            let item = NSMenuItem(title: "", action: #selector(permissionClicked(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = kind.rawValue
+            permissionItems[kind] = item
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+
+        cleanupItem.title = "整形 (cleanup)"
+        cleanupItem.action = #selector(toggleCleanup)
+        cleanupItem.target = self
+        menu.addItem(cleanupItem)
+
+        let logItem = NSMenuItem(title: "メトリクスログを開く", action: #selector(revealMetrics), keyEquivalent: "")
+        logItem.target = self
+        menu.addItem(logItem)
+
+        notificationItem.isEnabled = false
+        notificationItem.isHidden = true
+        menu.addItem(notificationItem)
+
+        menu.addItem(.separator())
+        let quit = NSMenuItem(title: "終了", action: #selector(quit), keyEquivalent: "q")
+        quit.target = self
+        menu.addItem(quit)
+
+        statusItem.menu = menu
+    }
+
+    // MARK: - Refresh
+
+    private func refreshAll() {
+        refreshPermissions()
+        refreshStatus()
+    }
+
+    private func refreshPermissions() {
+        for kind in PermissionKind.allCases {
+            guard let item = permissionItems[kind] else { continue }
+            let granted = permissions.status(kind) == .granted
+            let title = "● \(Self.label(for: kind)): \(granted ? "許可済み" : "未許可 (クリックで設定)")"
+            item.attributedString(color: granted ? .systemGreen : .systemRed, title: title)
+        }
+    }
+
+    private func refreshStatus() {
+        cleanupItem.state = pipeline.isCleanupEnabled ? .on : .off
+
+        let symbol: String
+        var tint: NSColor?
+        let text: String
+        switch pipeline.state {
+        case .recording:
+            symbol = "mic.fill"; tint = .systemRed; text = "状態: 録音中"
+        case .processing:
+            symbol = "waveform"; text = "状態: 処理中"
+        case .idle:
+            symbol = "mic"
+            if let modelError {
+                text = "状態: モデル読み込み失敗 (\(modelError))"
+            } else if !modelReady {
+                text = "状態: モデル読み込み中"
+            } else if !hotkeyRunning {
+                text = "状態: ホットキー待機中 (権限を許可してください)"
+            } else {
+                text = "状態: 待機中 (Option+Space で録音)"
+            }
+        }
+        stateItem.title = text
+        if let button = statusItem.button {
+            button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "VoiceInput")
+            button.image?.isTemplate = true
+            button.contentTintColor = tint
+        }
+    }
+
+    // MARK: - Hotkey
+
+    /// Runs for the app's lifetime: starts the hotkey once permissions are granted and notices
+    /// when they are revoked afterwards.
+    private func startPermissionPolling() {
+        tryStartHotkey()
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.refreshPermissions()
+                if self.hotkeyRunning {
+                    self.stopHotkeyIfPermissionRevoked()
+                } else {
+                    self.tryStartHotkey()
+                }
+            }
+        }
+    }
+
+    private func stopHotkeyIfPermissionRevoked() {
+        guard permissions.status(.accessibility) != .granted
+                || permissions.status(.inputMonitoring) != .granted else { return }
+        hotkey.stop()
+        hotkeyRunning = false
+        // A key release can no longer arrive; do not leave the recorder running.
+        pipeline.handle(.released)
+        showNotice("アクセシビリティ/入力監視の権限が取り消されたため、ホットキーを停止しました")
+        refreshStatus()
+    }
+
+    private func tryStartHotkey() {
+        guard !hotkeyRunning,
+              permissions.status(.accessibility) == .granted,
+              permissions.status(.inputMonitoring) == .granted else { return }
+        do {
+            try hotkey.start()
+            hotkeyRunning = true
+            hotkeyError = nil
+            refreshStatus()
+        } catch {
+            let message = (error as? HotkeyError)?.description ?? "\(error)"
+            if hotkeyError != message {
+                hotkeyError = message
+                showNotice(message)
+            }
+        }
+    }
+
+    // MARK: - Recording gate / notices
+
+    /// Reason recording cannot start, or nil: model not ready, or microphone permission missing.
+    /// Requests the mic permission on first use.
+    private func recordingBlocker() -> String? {
+        if let modelError {
+            loadModel()  // retry; the next press succeeds if it works this time
+            return "モデルの読み込みに失敗しました。再読み込みします: \(modelError)"
+        }
+        guard modelReady else { return "モデル読み込み中です。完了までお待ちください" }
+        switch permissions.status(.microphone) {
+        case .granted:
+            return nil
+        case .notDetermined:
+            Task { [weak self] in
+                guard let self else { return }
+                await self.permissions.request(.microphone)
+                self.refreshPermissions()
+            }
+            return "マイクの使用を許可してから、もう一度押してください"
+        case .denied:
+            return "マイク権限がありません。システム設定で許可してください"
+        }
+    }
+
+    /// Notifications are shown in the menu bar itself (title + menu line); this works for
+    /// bundled and unbundled builds alike, unlike UNUserNotificationCenter.
+    private func showNotice(_ message: String) {
+        notificationItem.title = "通知: \(message)"
+        notificationItem.isHidden = false
+        statusItem?.button?.title = " ⚠︎"
+        statusItem?.button?.toolTip = message
+        bannerClearTask?.cancel()
+        bannerClearTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.statusItem?.button?.title = ""
+            self?.statusItem?.button?.toolTip = nil
+        }
+    }
+
+    // MARK: - Actions
+
+    func menuWillOpen(_ menu: NSMenu) {
+        refreshAll()
+        tryStartHotkey()
+    }
+
+    @objc private func permissionClicked(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let kind = PermissionKind(rawValue: raw),
+              permissions.status(kind) != .granted else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            await self.permissions.request(kind)
+            if kind != .microphone || self.permissions.status(kind) == .denied {
+                self.permissions.openSettings(kind)
+            }
+            self.refreshAll()
+        }
+    }
+
+    @objc private func toggleCleanup() {
+        pipeline.isCleanupEnabled.toggle()
+        UserDefaults.standard.set(pipeline.isCleanupEnabled, forKey: Self.cleanupDefaultsKey)
+        refreshStatus()
+    }
+
+    @objc private func revealMetrics() {
+        if FileManager.default.fileExists(atPath: metricsURL.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([metricsURL])
+        } else {
+            NSWorkspace.shared.open(metricsURL.deletingLastPathComponent())
+        }
+    }
+
+    @objc private func quit() {
+        NSApplication.shared.terminate(nil)
+    }
+
+    private static func label(for kind: PermissionKind) -> String {
+        switch kind {
+        case .microphone: return "マイク"
+        case .accessibility: return "アクセシビリティ"
+        case .inputMonitoring: return "入力監視"
+        }
+    }
+}
+
+private extension NSMenuItem {
+    func attributedString(color: NSColor, title: String) {
+        let text = NSMutableAttributedString(string: title)
+        text.addAttribute(.foregroundColor, value: color, range: NSRange(location: 0, length: 1))
+        attributedTitle = text
+        self.title = title
+    }
+}
