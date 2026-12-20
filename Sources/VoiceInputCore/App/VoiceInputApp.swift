@@ -19,6 +19,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let permissions = PermissionManager()
     private let hotkey = HotkeyMonitor()
     private let transcriber = WhisperKitTranscriber()
+    private let dictionary = UserDictionary()
     private let metricsURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Logs/VoiceInput/metrics.jsonl")
 
@@ -42,8 +43,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         pipeline = DictationPipeline(
             recorder: Recorder(),
-            transcriber: transcriber,
-            cleaner: cleanupMode.makeCleaner(),
+            transcriber: DictionaryTranscriber(base: transcriber, dictionary: dictionary),
+            cleaner: DictionaryCleaner(base: cleanupMode.makeCleaner(), dictionary: dictionary),
             inserter: PasteInserter(),
             metrics: Metrics(fileURL: metricsURL),
             isCleanupEnabled: cleanupMode != .off,
@@ -127,6 +128,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         cleanupParent.submenu = cleanupMenu
         menu.addItem(cleanupParent)
+
+        let correctItem = NSMenuItem(title: "直前の入力を訂正…", action: #selector(correctLastInput), keyEquivalent: "")
+        correctItem.target = self
+        menu.addItem(correctItem)
+        let dictItem = NSMenuItem(title: "辞書ファイルを開く", action: #selector(revealDictionary), keyEquivalent: "")
+        dictItem.target = self
+        menu.addItem(dictItem)
 
         let logItem = NSMenuItem(title: "メトリクスログを開く", action: #selector(revealMetrics), keyEquivalent: "")
         logItem.target = self
@@ -283,6 +291,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Actions
 
     func menuWillOpen(_ menu: NSMenu) {
+        dictionary.reload()  // picks up hand edits of the dictionary file
         refreshAll()
         tryStartHotkey()
     }
@@ -306,10 +315,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         cleanupMode = mode
         mode.save()
         pipeline.isCleanupEnabled = mode != .off
-        pipeline.cleaner = mode.makeCleaner()
+        pipeline.cleaner = DictionaryCleaner(base: mode.makeCleaner(), dictionary: dictionary)
         pipeline.cleanerTimeout = mode.pipelineTimeout
         if let style = mode.cleanerStyle { LocalCleaner.prewarm(style: style) }
         refreshStatus()
+    }
+
+    /// Lets the user fix the last inserted text; the changed fragments become dictionary entries.
+    @objc private func correctLastInput() {
+        // The modal alert would take focus while a dictation could still paste into it.
+        guard pipeline.state == .idle else {
+            showNotice("処理が終わってから訂正してください")
+            return
+        }
+        guard !dictionary.isFileUnreadable else {
+            showNotice("辞書ファイルを読み込めません。JSON を直してから登録してください")
+            return
+        }
+        guard let original = pipeline.lastInsertedText else {
+            showNotice("訂正できる直前の入力がありません")
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "直前の入力を訂正"
+        alert.informativeText = "正しい表記に直してください。変えた部分が辞書に登録され、次回から自動で置き換わります。"
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 440, height: 24))
+        field.stringValue = original
+        alert.accessoryView = field
+        alert.addButton(withTitle: "登録")
+        alert.addButton(withTitle: "キャンセル")
+        alert.window.initialFirstResponder = field
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        let corrected = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pairs = UserDictionary.extractPairs(original: original, corrected: corrected)
+        guard !pairs.isEmpty else {
+            showNotice(corrected == original ? "変更がないので登録しませんでした" : "置き換えの形で登録できる変更がありませんでした")
+            return
+        }
+        let added = dictionary.add(pairs)
+        let summary = pairs.prefix(3).map { "\($0.wrong)→\($0.right)" }.joined(separator: "、")
+        showNotice("辞書に\(added)件登録: \(summary)")
+    }
+
+    @objc private func revealDictionary() {
+        dictionary.ensureFileExists()
+        if FileManager.default.fileExists(atPath: dictionary.fileURL.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([dictionary.fileURL])
+        } else {
+            NSWorkspace.shared.open(dictionary.fileURL.deletingLastPathComponent())
+        }
     }
 
     @objc private func revealMetrics() {

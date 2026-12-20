@@ -27,6 +27,9 @@ public final class DictationPipeline {
     }
     public var onStateChange: ((DictationState) -> Void)?
     public var isCleanupEnabled: Bool
+    /// The text most recently inserted (or left on the clipboard). Kept in memory only, so the
+    /// user can correct it and teach the dictionary; never written to disk or the metrics log.
+    public private(set) var lastInsertedText: String?
 
     private let recorder: AudioRecording
     private let transcriber: Transcriber
@@ -190,6 +193,7 @@ public final class DictationPipeline {
         metric.insertMs = Self.elapsedMs(since: insertStarted)
         metric.releaseToOutputMs = Self.elapsedMs(since: releasedAt)
         metric.charCount = text.count
+        lastInsertedText = text
         switch outcome {
         case .pasted:
             metric.outcome = "pasted"
