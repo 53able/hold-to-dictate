@@ -58,4 +58,36 @@ final class SegmentPlannerTests: XCTestCase {
         }
         XCTAssertEqual(incremental, oneShot)
     }
+
+    // MARK: - speculativeEnd
+
+    private func scanned(_ samples: [Float]) -> SegmentPlanner.Scan {
+        var scan = SegmentPlanner.Scan()
+        _ = planner.advance(&scan, over: samples)
+        return scan
+    }
+
+    func testSpeculativeEndIsNilWithoutSpeech() {
+        XCTAssertNil(planner.speculativeEnd(scanned(silence(1)), delay: 0.25))
+    }
+
+    func testSpeculativeEndIsNilBeforeTheDelay() {
+        XCTAssertNil(planner.speculativeEnd(scanned(speech(1) + silence(0.1)), delay: 0.25))
+    }
+
+    func testSpeculativeEndEqualsTheBoundaryTheLongPauseWouldProduce() throws {
+        let boundary = try XCTUnwrap(planner.boundaries(in: speech(1) + silence(0.8) + speech(1)).first)
+        let end = planner.speculativeEnd(scanned(speech(1) + silence(0.3)), delay: 0.25)
+        XCTAssertEqual(end, boundary)
+        XCTAssertEqual(planner.speculativeEnd(scanned(speech(1) + silence(0.5)), delay: 0.25), boundary)
+    }
+
+    func testSpeculativeEndIsNilOnceTheBoundaryIsReachedOrSpeechResumes() {
+        XCTAssertNil(planner.speculativeEnd(scanned(speech(1) + silence(0.8)), delay: 0.25), "a real boundary took over")
+        XCTAssertNil(planner.speculativeEnd(scanned(speech(1) + silence(0.3) + speech(0.2)), delay: 0.25))
+    }
+
+    func testSpeculativeEndRespectsTheMinimumSegmentLength() {
+        XCTAssertNil(planner.speculativeEnd(scanned(speech(0.25) + silence(0.3)), delay: 0.25))
+    }
 }

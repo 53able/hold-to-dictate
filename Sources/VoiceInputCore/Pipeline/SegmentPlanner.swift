@@ -74,6 +74,23 @@ public struct SegmentPlanner: Sendable {
         return nil
     }
 
+    /// While the open segment holds speech followed by `delay` of silence that has not yet reached
+    /// `pauseDuration`, returns the sample index at which this segment would be closed if the pause
+    /// went on (the position a boundary would take). Nil otherwise. Lets the pipeline start
+    /// processing the segment before the pause is long enough to be certain.
+    public func speculativeEnd(_ scan: Scan, delay: TimeInterval) -> Int? {
+        let frame = Self.frameLength
+        let pauseFrames = max(1, Int((pauseDuration * Self.sampleRate / Double(frame)).rounded()))
+        let delayFrames = max(1, Int((delay * Self.sampleRate / Double(frame)).rounded()))
+        let padding = min(Int(tailPadding * Self.sampleRate), pauseFrames * frame / 2)
+        guard scan.activeFrames >= WhisperKitTranscriber.minimumActiveFrames,
+              scan.silentFrames >= delayFrames, scan.silentFrames < pauseFrames,
+              padding <= scan.silentFrames * frame else { return nil }
+        let end = scan.silenceStart + padding
+        guard end - scan.segmentStart >= Int(minimumSegmentDuration * Self.sampleRate) else { return nil }
+        return end
+    }
+
     /// All boundaries in `samples`, in increasing order.
     public func boundaries(in samples: [Float]) -> [Int] {
         var scan = Scan()

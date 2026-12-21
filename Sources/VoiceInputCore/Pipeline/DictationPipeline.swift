@@ -40,6 +40,11 @@ public final class DictationPipeline {
     public var incrementalEnabled: Bool
     /// Silence that closes a segment in incremental mode. Read when a recording starts.
     public var pauseDuration: TimeInterval
+    /// A segment is processed already after this much silence, before `pauseDuration` is reached.
+    /// The result is used if the pause goes on or the key is released without further speech, and
+    /// dropped if speech resumes (measured: roughly halves the wait after release). nil turns it
+    /// off. Read when a recording starts.
+    public var speculativeDelay: TimeInterval?
     /// The text most recently inserted (or left on the clipboard). Kept in memory only, so the
     /// user can correct it and teach the dictionary; never written to disk or the metrics log.
     public private(set) var lastInsertedText: String?
@@ -81,6 +86,7 @@ public final class DictationPipeline {
         isCleanupEnabled: Bool = true,
         incrementalEnabled: Bool = true,
         pauseDuration: TimeInterval = 0.6,
+        speculativeDelay: TimeInterval? = 0.25,
         language: String? = "ja",
         cleanerTimeout: TimeInterval = 3.0,
         transcriptionTimeout: TimeInterval = 15.0,
@@ -99,6 +105,7 @@ public final class DictationPipeline {
         self.isCleanupEnabled = isCleanupEnabled
         self.incrementalEnabled = incrementalEnabled
         self.pauseDuration = pauseDuration
+        self.speculativeDelay = speculativeDelay
         self.language = language
         self.cleanerTimeout = cleanerTimeout
         self.transcriptionTimeout = transcriptionTimeout
@@ -182,21 +189,47 @@ public final class DictationPipeline {
         let samples = recorder.snapshot()
         while let boundary = session.planner.advance(&session.scan, over: samples) {
             let start = min(session.lastBoundary, boundary)
-            enqueueSegment(Array(samples[start..<boundary]), in: session)
             session.lastBoundary = boundary
+            // A speculation covers this segment only if it ended at exactly this boundary.
+            if let spec = session.speculative, spec.start == start, spec.end == boundary {
+                session.promote(spec)
+            } else {
+                session.discardSpeculation()
+                enqueueSegment(Array(samples[start..<boundary]), in: session)
+            }
+            session.speculative = nil
+        }
+        guard let delay = speculativeDelay else { return }
+        let end = session.planner.speculativeEnd(session.scan, delay: delay).flatMap { $0 <= samples.count ? $0 : nil }
+        if let spec = session.speculative, spec.end != end {
+            session.discardSpeculation()  // speech resumed, or the open segment changed
+        }
+        if session.speculative == nil, let end {
+            let start = session.lastBoundary
+            session.speculative = makeSegmentJob(Array(samples[start..<end]), start: start, end: end, in: session, counted: false)
         }
     }
 
     /// Suspends until every segment queued so far in the current recording has finished.
     func waitForQueuedSegments() async {
         _ = await session?.jobs.last?.value
+        _ = await session?.speculative?.job.value
     }
 
     private func enqueueSegment(_ samples: [Float], in session: IncrementalSession) {
+        let segment = makeSegmentJob(samples, start: 0, end: 0, in: session, counted: true)
+        session.jobs.append(segment.job)
+    }
+
+    /// Creates the job for one segment, chained behind the jobs queued so far. `counted: false`
+    /// is a speculative job: it counts as a precomputed segment only once promoted.
+    private func makeSegmentJob(_ samples: [Float], start: Int, end: Int, in session: IncrementalSession,
+                                counted: Bool) -> SpeculativeSegment {
         let clip = AudioClip(samples: samples)
         let timeout = effectiveTranscriptionTimeout(forAudioSeconds: clip.duration)
         let config = session.config
         let previous = session.jobs.last
+        let flags = JobFlags(counted: counted)
         let job = Task { [weak session] () -> SegmentOutcome in
             // Serial: one segment at a time (parallel model sessions are slower, not faster).
             let before = await previous?.value
@@ -204,20 +237,30 @@ public final class DictationPipeline {
                 return SegmentOutcome(error: "skipped")  // discarded, or a fallback is already certain
             }
             let outcome = await Self.runSegment(clip, config: config, transcriptionTimeout: timeout)
-            session?.completedCount += 1
+            flags.finished = true
+            if flags.counted { session?.completedCount += 1 }
             return outcome
         }
-        session.jobs.append(job)
+        return SpeculativeSegment(start: start, end: end, job: job, flags: flags)
     }
 
     /// Queues the tail after the last boundary and waits for every segment. Returns nil when the
     /// whole clip must be processed in one pass instead (a segment failed, or the wait ran out).
     private func finishSegments(of session: IncrementalSession, clip: AudioClip) async -> (outcomes: [SegmentOutcome], precomputed: Int)? {
-        let precomputed = session.completedCount
         let tailStart = min(session.lastBoundary, clip.samples.count)
         if tailStart < clip.samples.count {
-            enqueueSegment(Array(clip.samples[tailStart...]), in: session)
+            // A speculation that ended where the speech ended is the tail already, provided no
+            // speech came after it.
+            if let spec = session.speculative, spec.start == tailStart, spec.end <= clip.samples.count,
+               WhisperKitTranscriber.isSilent(Array(clip.samples[spec.end...])) {
+                session.promote(spec)
+                session.speculative = nil
+            } else {
+                session.discardSpeculation()
+                enqueueSegment(Array(clip.samples[tailStart...]), in: session)
+            }
         }
+        let precomputed = session.completedCount
         let jobs = session.jobs
         // Every job has its own timeouts; this caps the total wait after release at what a
         // single pass over the clip would be allowed, plus one cleanup allowance per pending segment.
@@ -245,7 +288,7 @@ public final class DictationPipeline {
 
         var outcomes: [SegmentOutcome]
         var precomputed = 0
-        if let session, !session.jobs.isEmpty,
+        if let session, !session.jobs.isEmpty || session.speculative != nil,
            let finished = await finishSegments(of: session, clip: clip) {
             outcomes = finished.outcomes
             precomputed = finished.precomputed
@@ -408,6 +451,8 @@ final class IncrementalSession {
     var lastBoundary = 0
     var jobs: [Task<SegmentOutcome, Never>] = []
     var completedCount = 0
+    /// A segment started before its pause was long enough to be certain (see `speculativeDelay`).
+    var speculative: SpeculativeSegment?
     var monitor: Task<Void, Never>?
 
     init(config: SegmentConfig, planner: SegmentPlanner) {
@@ -420,5 +465,32 @@ final class IncrementalSession {
     func cancel() {
         monitor?.cancel()
         jobs.forEach { $0.cancel() }
+        discardSpeculation()
     }
+
+    /// Makes a speculative segment a real one.
+    func promote(_ spec: SpeculativeSegment) {
+        jobs.append(spec.job)
+        spec.flags.counted = true
+        if spec.flags.finished { completedCount += 1 }
+    }
+
+    func discardSpeculation() {
+        speculative?.job.cancel()
+        speculative = nil
+    }
+}
+
+/// Completion bookkeeping shared between a segment job and its session (main actor only).
+final class JobFlags {
+    var finished = false
+    var counted: Bool
+    init(counted: Bool) { self.counted = counted }
+}
+
+struct SpeculativeSegment {
+    let start: Int
+    let end: Int
+    let job: Task<SegmentOutcome, Never>
+    let flags: JobFlags
 }
