@@ -106,7 +106,7 @@ final class DictationPipelineTests: XCTestCase {
         transcriptionTimeout: TimeInterval = 15.0,
         perAudioSecond: TimeInterval = 0,
         incremental: Bool = true,
-        speculativeDelay: TimeInterval? = nil,
+        speculativeDelay: TimeInterval? = 0.25,  // the production default
         pollInterval: TimeInterval = 0.1,
         blocker: @escaping () -> String? = { nil }
     ) -> DictationPipeline {
@@ -604,6 +604,7 @@ final class DictationPipelineTests: XCTestCase {
         pipeline.handle(.released)  // no scan in between: the release check must catch it
         await pipeline.waitUntilIdle()
 
+        XCTAssertEqual(transcriber.callCount, 2, "the speculation was not reused")
         XCTAssertEqual(inserter.inserted, ["全体。"])
         XCTAssertEqual(metrics.records.first?.precomputedSegments, 0)
     }
@@ -646,5 +647,53 @@ final class DictationPipelineTests: XCTestCase {
         XCTAssertEqual(transcriber.callCount, 1)
         XCTAssertEqual(inserter.inserted, ["今日は。"])
         XCTAssertEqual(metrics.records.first?.precomputedSegments, 0)
+    }
+
+    func testPromotingAnUnfinishedSpeculationLeavesItUncounted() async {
+        let pipeline = makeSpeculativePipeline()
+        transcriber.stallSeconds = 0.15
+        recorder.clip = AudioClip(samples: Self.segmentA + Self.tone(0.5, 0))
+        pipeline.handle(.pressed)
+        pipeline.scanForSegments()
+        pipeline.handle(.released)  // the speculative job is still running
+        await pipeline.waitUntilIdle()
+
+        XCTAssertEqual(transcriber.callCount, 1)
+        XCTAssertEqual(inserter.inserted, ["今日は。"])
+        XCTAssertEqual(metrics.records.first?.segmentCount, 1)
+        XCTAssertEqual(metrics.records.first?.precomputedSegments, 0, "it finished after the release")
+    }
+
+    func testSpeculationAfterAnEarlierBoundaryChainsInOrder() async {
+        let pipeline = makeSpeculativePipeline()
+        let clip = Self.segmentA + Self.pause + Self.segmentB + Self.tone(0.5, 0)
+        recorder.clip = AudioClip(samples: clip)
+        recorder.snapshotSamples = Self.segmentA + Self.pause + Self.segmentB + Self.shortPause
+        pipeline.handle(.pressed)
+        pipeline.scanForSegments()  // boundary after A, speculation for B
+        await pipeline.waitForQueuedSegments()
+        XCTAssertEqual(transcriber.callCount, 2)
+        pipeline.handle(.released)
+        await pipeline.waitUntilIdle()
+
+        XCTAssertEqual(transcriber.callCount, 2, "no pass after the release")
+        XCTAssertEqual(inserter.inserted, ["今日は。晴れです。"])
+        XCTAssertEqual(metrics.records.first?.segmentCount, 2)
+        XCTAssertEqual(metrics.records.first?.precomputedSegments, 2)
+    }
+
+    func testFailedSpeculationWithNothingElseQueuedRunsOneWholePass() async {
+        let pipeline = makeSpeculativePipeline()
+        transcriber.responder = { _ in throw TestError(message: "boom") }
+        recorder.clip = AudioClip(samples: Self.speculating + Self.segmentB)  // speech resumed
+        pipeline.handle(.pressed)
+        pipeline.scanForSegments()
+        await pipeline.waitForQueuedSegments()
+        XCTAssertEqual(transcriber.callCount, 1)
+        pipeline.handle(.released)
+        await pipeline.waitUntilIdle()
+
+        XCTAssertEqual(transcriber.callCount, 2, "the speculation plus one whole pass, not a tail pass and a repeat")
+        XCTAssertTrue(metrics.records.first?.outcome.hasPrefix("error:") == true)
     }
 }

@@ -43,7 +43,7 @@ public final class DictationPipeline {
     /// A segment is processed already after this much silence, before `pauseDuration` is reached.
     /// The result is used if the pause goes on or the key is released without further speech, and
     /// dropped if speech resumes (measured: roughly halves the wait after release). nil turns it
-    /// off. Read when a recording starts.
+    /// off. Read at every scan, so it is meant to be set before recording.
     public var speculativeDelay: TimeInterval?
     /// The text most recently inserted (or left on the clipboard). Kept in memory only, so the
     /// user can correct it and teach the dictionary; never written to disk or the metrics log.
@@ -257,9 +257,13 @@ public final class DictationPipeline {
                 session.speculative = nil
             } else {
                 session.discardSpeculation()
+                // Nothing usable was computed yet: one pass over the clip, not a tail that would
+                // have to be repeated over the whole clip if it failed.
+                if session.jobs.isEmpty { return nil }
                 enqueueSegment(Array(clip.samples[tailStart...]), in: session)
             }
         }
+        if session.jobs.isEmpty { return nil }
         let precomputed = session.completedCount
         let jobs = session.jobs
         // Every job has its own timeouts; this caps the total wait after release at what a
