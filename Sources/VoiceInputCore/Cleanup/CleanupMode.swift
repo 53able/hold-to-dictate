@@ -3,7 +3,9 @@ import Foundation
 /// How dictated text is cleaned before it is inserted. Chosen from the menu and persisted.
 public enum CleanupMode: String, CaseIterable, Sendable {
     case off
-    /// Filler removal and punctuation (default).
+    /// Deterministic rule-based filler removal only. No model call, so it adds no wait (default).
+    case rule
+    /// Rules plus on-device AI refinement of fillers and punctuation (adds roughly 0.7-1.5 s).
     case filler
     /// Filler removal plus word choice, sentence direction and politeness (nihongo-skeleton-writing).
     case prose
@@ -11,7 +13,8 @@ public enum CleanupMode: String, CaseIterable, Sendable {
     public var menuTitle: String {
         switch self {
         case .off: return "整形なし"
-        case .filler: return "フィラー整形"
+        case .rule: return "ルール整形（高速・既定）"
+        case .filler: return "フィラー整形（AI）"
         case .prose: return "文章整形 (nihongo-skeleton-writing)"
         }
     }
@@ -23,19 +26,22 @@ public enum CleanupMode: String, CaseIterable, Sendable {
 
     public var cleanerStyle: LocalCleaner.Style? {
         switch self {
-        case .off: return nil
+        case .off, .rule: return nil
         case .filler: return .filler
         case .prose: return .prose
         }
     }
 
-    public func makeCleaner() -> Cleaner { LocalCleaner(style: cleanerStyle ?? .filler) }
+    public func makeCleaner() -> Cleaner {
+        guard let style = cleanerStyle else { return RuleCleaner() }
+        return LocalCleaner(style: style)
+    }
 
     /// Reads the stored mode; migrates the former boolean `cleanupEnabled` setting.
     public static func load(from defaults: UserDefaults = .standard) -> CleanupMode {
         if let raw = defaults.string(forKey: "cleanupMode"), let mode = CleanupMode(rawValue: raw) { return mode }
         if defaults.object(forKey: "cleanupEnabled") != nil { return defaults.bool(forKey: "cleanupEnabled") ? .filler : .off }
-        return .filler
+        return .rule
     }
 
     public func save(to defaults: UserDefaults = .standard) { defaults.set(rawValue, forKey: "cleanupMode") }
