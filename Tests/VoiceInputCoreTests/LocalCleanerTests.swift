@@ -110,15 +110,8 @@ final class CleanupModeTests: XCTestCase {
         XCTAssertEqual(CleanupMode.load(from: d), .prose)
     }
 
-    func testRuleModeUsesNoModelAndRemovesFillers() async throws {
-        XCTAssertNil(CleanupMode.rule.cleanerStyle)
-        let cleaned = try await CleanupMode.rule.makeCleaner().clean("えーと、明日の会議は十時からです")
-        XCTAssertFalse(cleaned.contains("えーと"))
-        XCTAssertTrue(cleaned.contains("明日の会議"))
-    }
-
-    func testMenuOrderPutsRuleBeforeModelModes() {
-        XCTAssertEqual(CleanupMode.allCases, [.off, .rule, .filler, .prose])
+    func testMenuOrder() {
+        XCTAssertEqual(CleanupMode.allCases, [.off, .filler, .prose])
     }
 
     func testOffHasNoCleanerStyle() {
