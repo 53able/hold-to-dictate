@@ -5,7 +5,7 @@ import AppKit
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let permissions = PermissionManager()
     private let hotkey = HotkeyMonitor()
-    private let transcriber = WhisperKitTranscriber()
+    private let transcriber: WhisperKitTranscriber
     private let dictionary = UserDictionary()
     private let metricsURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Logs/VoiceInput/metrics.jsonl")
@@ -14,11 +14,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var menuBar: MenuBarController!
     private let settings: AppSettings
     private var cleanupMode: CleanupMode
+    /// The model chosen in the menu; `transcriber` was created with the one stored at launch.
+    private var speechModel: SpeechModel
+    private let launchSpeechModel: SpeechModel
 
     override init() {
         let settings = AppSettings()
         self.settings = settings
         self.cleanupMode = settings.cleanupMode
+        let speechModel = SpeechModel.load()
+        self.speechModel = speechModel
+        self.launchSpeechModel = speechModel
+        self.transcriber = WhisperKitTranscriber(model: speechModel.whisperKitName)
         super.init()
     }
 
@@ -84,6 +91,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         MenuBarController.Actions(
             permissionClicked: { [weak self] in self?.permissionClicked($0) },
             cleanupModeSelected: { [weak self] in self?.cleanupModeSelected($0) },
+            speechModelSelected: { [weak self] in self?.speechModelSelected($0) },
             toggleIncremental: { [weak self] in self?.toggleIncremental() },
             correctLastInput: { [weak self] in self?.correctLastInput() },
             revealDictionary: { [weak self] in self?.revealDictionary() },
@@ -110,6 +118,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menuBar.renderStatus(
             StatusPresenter.present(state: pipeline.state, status: status),
             cleanupMode: cleanupMode,
+            speechModel: speechModel,
             incrementalEnabled: pipeline.incrementalEnabled
         )
     }
@@ -218,6 +227,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dictationSettings.cleanerTimeout = mode.pipelineTimeout
         pipeline.apply(dictationSettings)
         if let style = mode.cleanerStyle { LocalCleaner.prewarm(style: style) }
+        refreshStatus()
+    }
+
+    /// The model is loaded once at launch, so the choice is stored and applies after a restart.
+    private func speechModelSelected(_ model: SpeechModel) {
+        speechModel = model
+        model.save()
+        if model != launchSpeechModel {
+            showNotice("音声認識モデルを変更しました。アプリを再起動すると反映されます")
+        }
         refreshStatus()
     }
 

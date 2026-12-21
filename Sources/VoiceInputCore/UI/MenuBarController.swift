@@ -8,6 +8,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     struct Actions {
         var permissionClicked: (PermissionKind) -> Void
         var cleanupModeSelected: (CleanupMode) -> Void
+        var speechModelSelected: (SpeechModel) -> Void
         var toggleIncremental: () -> Void
         var correctLastInput: () -> Void
         var revealDictionary: () -> Void
@@ -22,6 +23,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let stateItem = NSMenuItem()
     private let notificationItem = NSMenuItem()
     private var cleanupItems: [CleanupMode: NSMenuItem] = [:]
+    private var speechModelItems: [SpeechModel: NSMenuItem] = [:]
     private let incrementalItem = NSMenuItem()
     private var permissionItems: [PermissionKind: NSMenuItem] = [:]
     private var bannerClearTask: Task<Void, Never>?
@@ -64,6 +66,18 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         cleanupParent.submenu = cleanupMenu
         menu.addItem(cleanupParent)
 
+        let modelParent = NSMenuItem(title: "音声認識モデル（次回起動時に反映）", action: nil, keyEquivalent: "")
+        let modelMenu = NSMenu()
+        for model in SpeechModel.allCases {
+            let item = NSMenuItem(title: model.menuTitle, action: #selector(speechModelSelected(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = model.rawValue
+            speechModelItems[model] = item
+            modelMenu.addItem(item)
+        }
+        modelParent.submenu = modelMenu
+        menu.addItem(modelParent)
+
         incrementalItem.title = "先行処理（高速）"
         incrementalItem.action = #selector(toggleIncremental)
         incrementalItem.target = self
@@ -103,8 +117,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         }
     }
 
-    func renderStatus(_ view: StatusViewModel, cleanupMode: CleanupMode, incrementalEnabled: Bool) {
+    func renderStatus(_ view: StatusViewModel, cleanupMode: CleanupMode, speechModel: SpeechModel, incrementalEnabled: Bool) {
         for (mode, item) in cleanupItems { item.state = mode == cleanupMode ? .on : .off }
+        for (model, item) in speechModelItems { item.state = model == speechModel ? .on : .off }
         incrementalItem.state = incrementalEnabled ? .on : .off
 
         stateItem.title = view.text
@@ -148,6 +163,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     @objc private func cleanupModeSelected(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String, let mode = CleanupMode(rawValue: raw) else { return }
         actions.cleanupModeSelected(mode)
+    }
+
+    @objc private func speechModelSelected(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let model = SpeechModel(rawValue: raw) else { return }
+        actions.speechModelSelected(model)
     }
 
     @objc private func toggleIncremental() { actions.toggleIncremental() }
