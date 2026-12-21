@@ -41,6 +41,38 @@ open build/HoldToDictate.app
 
 開発用: `swift build` / `swift test`。
 
+## 構成
+
+`Package.swift` のターゲットは 3 つ。
+
+| ターゲット | 中身 | 依存 |
+|---|---|---|
+| `DictationCore`（`Sources/DictationCore`） | Domain + Application | なし（WhisperKit・AppKit を使わない） |
+| `VoiceInputCore`（`Sources/VoiceInputCore`） | Adapters + UI | `DictationCore`、WhisperKit |
+| `HoldToDictate`（`Sources/HoldToDictate`） | 実行ファイル。`main.swift` のみ | `VoiceInputCore` |
+
+テストは `Tests/VoiceInputCoreTests`（`DictationCore` と `VoiceInputCore` を対象）。
+
+| フォルダ | 役割 | 主な型 |
+|---|---|---|
+| `DictationCore/Domain` | 外部に依存しない純粋な値・規則 | `DictationState`、`AudioClip`、`CleanupMode`、`CleanupPolicy`、`SegmentPlanner`、`SpeechGate`、`TranscriptJoiner`、`CorrectionRules`、`DictionaryEntry`、`DictationMetric`、`HotkeyEvent`、`PermissionKind` |
+| `DictationCore/Application` | 認識から貼り付けまでの流れ。外部とのやり取りは `Ports.swift` のプロトコル経由 | `DictationPipeline`、`IncrementalSegmenter`、`SegmentRunner`、`CorrectionUseCase`、`DictationSettings`、`DictionaryTranscriber` / `DictionaryCleaner`、ポート（`Transcriber`、`Cleaner`、`TextInserter`、`AudioRecording`、`MetricsSink`） |
+| `VoiceInputCore/Adapters` | ポートの実装と OS・外部ライブラリとの接続 | `WhisperKitTranscriber`、`LocalCleaner`、`RuleCleaner`、`Recorder`、`PasteInserter`、`SecureInputGuard`、`HotkeyMonitor`、`PermissionManager`、`Metrics`、`UserDictionary` |
+| `VoiceInputCore/UI` | メニューバーと起動処理。Adapters と Application を組み立てる | `VoiceInputApp`、`AppDelegate`、`MenuBarController`、`StatusPresenter`、`AppSettings`、`AppStatus` |
+
+依存の向きは UI / Adapters → Application → Domain の一方向。内側の層（Domain / Application）は、Adapters の具象型や OS 固有の型（AppKit、WhisperKit など）を参照しない。次の 2 つで守る。
+
+- コンパイラ: `DictationCore` ターゲットは依存を持たないため、WhisperKit や Adapters の型を参照するとビルドが通らない。
+- `Scripts/check-architecture.sh`: `Sources/DictationCore` の Domain / Application を走査し、禁止された `import`（AppKit、AVFoundation、WhisperKit、FoundationModels など）と、禁止シンボル（Adapters の具象型名、`UserDefaults`、`FileManager`、AppKit の型）の参照を検出する。既知の違反は `Scripts/architecture-allowlist.txt` に登録できる（登録した件数を超える違反と、該当しなくなった古いエントリは失敗扱い。現在は登録なし）。チェッカー自体の自己テストは `Scripts/test-check-architecture.sh`。
+
+CI（`.github/workflows/ci.yml`）はプルリクエストで `swift test`、チェッカーの自己テスト、アーキテクチャチェックを実行する。ローカルでは次のとおり。
+
+```sh
+swift test
+Scripts/test-check-architecture.sh
+Scripts/check-architecture.sh
+```
+
 ## 使い方
 
 1. 起動するとメニューバーにマイクアイコンが出る。メニューで 3 権限の状態（緑: 許可済み / 赤: 未許可）を確認し、赤い項目をクリックして許可する。

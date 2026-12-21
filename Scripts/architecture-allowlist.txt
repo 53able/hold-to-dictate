@@ -1,0 +1,5 @@
+# Known Domain/Application layering violations (see Scripts/check_architecture.py).
+# One entry per line:  <path relative to Sources/DictationCore>:<Symbol or module>:<count>:<phase-note>
+# e.g.                 Application/DictationPipeline.swift:WhisperKitTranscriber:1:1b
+# A violation is allowed when an entry has count >= occurrences. More occurrences fail;
+# an entry that matches nothing (stale) fails, so delete entries in the commit that fixes them.

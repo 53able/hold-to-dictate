@@ -1,0 +1,32 @@
+import DictationCore
+
+/// What the menu bar shows: the status-item symbol, its tint, and the status line text.
+struct StatusViewModel: Equatable {
+    enum Tint: Equatable { case recording, none }
+    let symbol: String
+    let tint: Tint
+    let text: String
+}
+
+enum StatusPresenter {
+    static func present(state: DictationState, status: AppStatus) -> StatusViewModel {
+        switch state {
+        case .recording:
+            return StatusViewModel(symbol: "mic.fill", tint: .recording, text: "状態: 録音中")
+        case .processing:
+            return StatusViewModel(symbol: "waveform", tint: .none, text: "状態: 処理中")
+        case .idle:
+            let text: String
+            if let modelError = status.modelError {
+                text = "状態: モデル読み込み失敗 (\(modelError))"
+            } else if !status.modelReady {
+                text = "状態: モデル読み込み中"
+            } else if !status.hotkeyRunning {
+                text = "状態: ホットキー待機中 (権限を許可してください)"
+            } else {
+                text = "状態: 待機中 (Option+Space で録音)"
+            }
+            return StatusViewModel(symbol: "mic", tint: .none, text: text)
+        }
+    }
+}

@@ -1,5 +1,6 @@
 import AppKit
 import XCTest
+@testable import DictationCore
 @testable import VoiceInputCore
 
 private final class CallCounter: @unchecked Sendable {
