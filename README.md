@@ -7,13 +7,28 @@ Option+Space を押している間だけ録音し、認識・整形したテキ�
 ## 要件
 
 - macOS 14 以上
-- Xcode（Swift 6 ツールチェーン。`swift-tools-version: 6.0`）
+- Xcode（Swift 6 ツールチェーン。`swift-tools-version: 6.0`）。ソースからビルドする場合のみ。ビルド済みアプリには不要
 - 次の 3 つの権限
   - マイク
   - アクセシビリティ（Cmd+V の送出）
   - 入力監視（グローバルホットキー）
 - 初回起動時に WhisperKit のモデル（`openai_whisper-small`）をダウンロードする。ネットワークが必要。
 - 整形は macOS 26 以上なら Apple Foundation Models を併用し、それ未満ではルールベースのみ。
+
+## インストール（ビルド済みアプリ）
+
+[Releases](https://github.com/53able/hold-to-dictate/releases) から最新の `HoldToDictate-<version>-macos.zip` をダウンロードします。
+
+```sh
+shasum -a 256 -c HoldToDictate-<version>-macos.zip.sha256   # 任意: 同じ Release の SHA-256 ファイルと照合
+unzip HoldToDictate-<version>-macos.zip
+xattr -cr HoldToDictate.app                                  # 隔離属性を外す（未署名扱いで止められるため）
+open HoldToDictate.app
+```
+
+- 配布物は ad-hoc 署名です。Apple Developer ID での署名と公証はしていないため、Gatekeeper に止められます。`xattr -cr` の代わりに、右クリックの「開く」でも起動できます。
+- 署名がバージョンごとに変わるため、更新のたびにマイク・アクセシビリティ・入力監視を再度許可する必要があります。
+- 動作確認は開発者の環境のみです（「既知の制限」を参照）。
 
 ## ビルド
 
@@ -89,7 +104,7 @@ jq -s '[.[].releaseToOutputMs] | sort | {p50: .[length*0.5|floor], p95: .[length
 - 貼り付けはクリップボード経由（退避 → 書き込み → Cmd+V → 復元）。クリップボード履歴ツールには TransientType を付与して残らないようにしているが、ツール側の対応次第。
 - Secure Input が有効な間は貼り付けできず、クリップボードに残すのみ。
 - 初回はモデルのダウンロードと読み込みに時間がかかる。
-- 公証・配布は対象外（個人利用前提）。
+- 配布物は ad-hoc 署名のみで、公証はしていない（「インストール」を参照）。
 
 ## 個人辞書
 
@@ -113,9 +128,7 @@ jq -s '[.[].releaseToOutputMs] | sort | {p50: .[length*0.5|floor], p95: .[length
 
 配布物は ad-hoc 署名です（Apple Developer ID での署名・公証はしていません）。
 
-- ダウンロードした `.app` は Gatekeeper に止められます。展開後に `xattr -cr HoldToDictate.app` を実行するか、右クリックの「開く」で起動します。
-- 署名がバージョンごとに変わるため、更新のたびにマイク・アクセシビリティ・入力監視の権限を再度許可する必要があります。
-- リポジトリが private の間は、Release の添付物のダウンロードに GitHub の認証が必要です。
+- 配布物の起動手順と制限は「インストール」を参照してください。
 - ローカルで配布物を作るには `Scripts/package-release.sh <version>` を実行します（`dist/` に出力）。
 
 ## ライセンス
