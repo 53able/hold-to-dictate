@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import DictationCore
 
 /// Pure push-to-talk logic for Option+Space, independent of any event tap.
 struct HotkeyStateMachine {

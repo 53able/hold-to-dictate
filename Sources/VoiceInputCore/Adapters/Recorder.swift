@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import DictationCore
 
 /// Accumulates 16 kHz mono samples up to a fixed cap to bound memory.
 public struct SampleBuffer: Sendable {
@@ -220,3 +221,5 @@ public final class Recorder: @unchecked Sendable {
         lock.unlock()
     }
 }
+
+extension Recorder: AudioRecording {}

@@ -1,0 +1,175 @@
+import DictationCore
+import AppKit
+
+/// Owns the status item and its menu: builds the items, renders plain values into them, and
+/// forwards clicks to `Actions`. Holds no app state of its own besides the notice banner.
+@MainActor
+final class MenuBarController: NSObject, NSMenuDelegate {
+    struct Actions {
+        var permissionClicked: (PermissionKind) -> Void
+        var cleanupModeSelected: (CleanupMode) -> Void
+        var toggleIncremental: () -> Void
+        var correctLastInput: () -> Void
+        var revealDictionary: () -> Void
+        var revealMetrics: () -> Void
+        var quit: () -> Void
+        var menuWillOpen: () -> Void
+    }
+
+    private let actions: Actions
+    private let statusItem: NSStatusItem
+    private let menu = NSMenu()
+    private let stateItem = NSMenuItem()
+    private let notificationItem = NSMenuItem()
+    private var cleanupItems: [CleanupMode: NSMenuItem] = [:]
+    private let incrementalItem = NSMenuItem()
+    private var permissionItems: [PermissionKind: NSMenuItem] = [:]
+    private var bannerClearTask: Task<Void, Never>?
+
+    init(actions: Actions) {
+        self.actions = actions
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        super.init()
+        buildMenu()
+    }
+
+    // MARK: - Menu construction
+
+    private func buildMenu() {
+        menu.delegate = self
+        menu.autoenablesItems = false
+
+        stateItem.isEnabled = false
+        menu.addItem(stateItem)
+        menu.addItem(.separator())
+
+        for kind in PermissionKind.allCases {
+            let item = NSMenuItem(title: "", action: #selector(permissionClicked(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = kind.rawValue
+            permissionItems[kind] = item
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+
+        let cleanupParent = NSMenuItem(title: "整形", action: nil, keyEquivalent: "")
+        let cleanupMenu = NSMenu()
+        for mode in CleanupMode.allCases {
+            let item = NSMenuItem(title: mode.menuTitle, action: #selector(cleanupModeSelected(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = mode.rawValue
+            cleanupItems[mode] = item
+            cleanupMenu.addItem(item)
+        }
+        cleanupParent.submenu = cleanupMenu
+        menu.addItem(cleanupParent)
+
+        incrementalItem.title = "先行処理（高速）"
+        incrementalItem.action = #selector(toggleIncremental)
+        incrementalItem.target = self
+        menu.addItem(incrementalItem)
+
+        let correctItem = NSMenuItem(title: "直前の入力を訂正…", action: #selector(correctLastInput), keyEquivalent: "")
+        correctItem.target = self
+        menu.addItem(correctItem)
+        let dictItem = NSMenuItem(title: "辞書ファイルを開く", action: #selector(revealDictionary), keyEquivalent: "")
+        dictItem.target = self
+        menu.addItem(dictItem)
+
+        let logItem = NSMenuItem(title: "メトリクスログを開く", action: #selector(revealMetrics), keyEquivalent: "")
+        logItem.target = self
+        menu.addItem(logItem)
+
+        notificationItem.isEnabled = false
+        notificationItem.isHidden = true
+        menu.addItem(notificationItem)
+
+        menu.addItem(.separator())
+        let quit = NSMenuItem(title: "終了", action: #selector(quit), keyEquivalent: "q")
+        quit.target = self
+        menu.addItem(quit)
+
+        statusItem.menu = menu
+    }
+
+    // MARK: - Rendering
+
+    func renderPermissions(_ statuses: [PermissionKind: PermissionStatus]) {
+        for kind in PermissionKind.allCases {
+            guard let item = permissionItems[kind], let status = statuses[kind] else { continue }
+            let granted = status == .granted
+            let title = "● \(Self.label(for: kind)): \(granted ? "許可済み" : "未許可 (クリックで設定)")"
+            item.attributedString(color: granted ? .systemGreen : .systemRed, title: title)
+        }
+    }
+
+    func renderStatus(_ view: StatusViewModel, cleanupMode: CleanupMode, incrementalEnabled: Bool) {
+        for (mode, item) in cleanupItems { item.state = mode == cleanupMode ? .on : .off }
+        incrementalItem.state = incrementalEnabled ? .on : .off
+
+        stateItem.title = view.text
+        if let button = statusItem.button {
+            button.image = NSImage(systemSymbolName: view.symbol, accessibilityDescription: "HoldToDictate")
+            button.image?.isTemplate = true
+            switch view.tint {
+            case .recording: button.contentTintColor = .systemRed
+            case .none: button.contentTintColor = nil
+            }
+        }
+    }
+
+    /// Notifications are shown in the menu bar itself (title + menu line); this works for
+    /// bundled and unbundled builds alike, unlike UNUserNotificationCenter.
+    func showNotice(_ message: String) {
+        notificationItem.title = "通知: \(message)"
+        notificationItem.isHidden = false
+        statusItem.button?.title = " ⚠︎"
+        statusItem.button?.toolTip = message
+        bannerClearTask?.cancel()
+        bannerClearTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.statusItem.button?.title = ""
+            self?.statusItem.button?.toolTip = nil
+        }
+    }
+
+    // MARK: - Actions
+
+    func menuWillOpen(_ menu: NSMenu) {
+        actions.menuWillOpen()
+    }
+
+    @objc private func permissionClicked(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let kind = PermissionKind(rawValue: raw) else { return }
+        actions.permissionClicked(kind)
+    }
+
+    @objc private func cleanupModeSelected(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let mode = CleanupMode(rawValue: raw) else { return }
+        actions.cleanupModeSelected(mode)
+    }
+
+    @objc private func toggleIncremental() { actions.toggleIncremental() }
+    @objc private func correctLastInput() { actions.correctLastInput() }
+    @objc private func revealDictionary() { actions.revealDictionary() }
+    @objc private func revealMetrics() { actions.revealMetrics() }
+    @objc private func quit() { actions.quit() }
+
+    private static func label(for kind: PermissionKind) -> String {
+        switch kind {
+        case .microphone: return "マイク"
+        case .accessibility: return "アクセシビリティ"
+        case .inputMonitoring: return "入力監視"
+        }
+    }
+}
+
+private extension NSMenuItem {
+    func attributedString(color: NSColor, title: String) {
+        let text = NSMutableAttributedString(string: title)
+        text.addAttribute(.foregroundColor, value: color, range: NSRange(location: 0, length: 1))
+        attributedTitle = text
+        self.title = title
+    }
+}

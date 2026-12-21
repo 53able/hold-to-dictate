@@ -1,4 +1,5 @@
 import Foundation
+import DictationCore
 
 /// Deterministic, offline, rule-based cleanup for Japanese-centric dictation.
 /// Conservative: only clear fillers are removed; anything ambiguous is kept.

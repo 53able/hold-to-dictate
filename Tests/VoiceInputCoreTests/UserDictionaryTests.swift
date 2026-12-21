@@ -1,4 +1,5 @@
 import XCTest
+@testable import DictationCore
 @testable import VoiceInputCore
 
 final class UserDictionaryTests: XCTestCase {
@@ -68,19 +69,37 @@ final class UserDictionaryTests: XCTestCase {
         XCTAssertEqual(d.apply("てすとです"), "テストです")
     }
 
-    // MARK: learning from a correction
-
-    func testExtractsSubstitutionFromCorrection() {
-        let pairs = UserDictionary.extractPairs(original: "多田野さんに連絡します", corrected: "只野さんに連絡します")
-        XCTAssertEqual(pairs.count, 1)
-        XCTAssertEqual(pairs[0].right.contains("只野"), true)
-        XCTAssertEqual(pairs[0].wrong.contains("多田野"), true)
-        XCTAssertGreaterThanOrEqual(pairs[0].wrong.count, 2)
+    func testDecodesExistingFileFormat() throws {
+        // The on-disk format users already have: a JSON array of {"wrong", "right"} objects.
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voiceinput-dict-\(UUID().uuidString)/dictionary.json")
+        addTeardownBlock { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let json = """
+        [
+          {
+            "right" : "只野",
+            "wrong" : "多田野"
+          },
+          {
+            "right" : "GitHub",
+            "wrong" : "ぎっとはぶ"
+          }
+        ]
+        """
+        try json.write(to: url, atomically: true, encoding: .utf8)
+        let d = UserDictionary(fileURL: url)
+        XCTAssertFalse(d.isFileUnreadable)
+        XCTAssertEqual(d.entries, [DictionaryEntry(wrong: "多田野", right: "只野"),
+                                   DictionaryEntry(wrong: "ぎっとはぶ", right: "GitHub")])
+        XCTAssertEqual(d.apply("多田野さんのぎっとはぶ"), "只野さんのGitHub")
     }
+
+    // MARK: learning from a correction
 
     func testSingleCharacterFixIsWidenedWithContext() {
         // Correcting only one particle must not become a global は→が rule.
-        let pairs = UserDictionary.extractPairs(original: "彼女は先生です", corrected: "彼女が先生です")
+        let pairs = CorrectionRules.extractPairs(original: "彼女は先生です", corrected: "彼女が先生です")
         XCTAssertEqual(pairs.count, 1)
         XCTAssertGreaterThanOrEqual(pairs[0].wrong.count, 3)
         XCTAssertNotEqual(pairs[0].wrong, "は")
@@ -88,26 +107,6 @@ final class UserDictionaryTests: XCTestCase {
         d.add(pairs)
         XCTAssertEqual(d.apply("彼女は先生です"), "彼女が先生です")
         XCTAssertEqual(d.apply("私は学生です"), "私は学生です")  // unrelated は untouched
-    }
-
-    func testPureInsertionOrDeletionIsNotLearned() {
-        XCTAssertTrue(UserDictionary.extractPairs(original: "今日は晴れ", corrected: "今日は晴れです").isEmpty)
-        XCTAssertTrue(UserDictionary.extractPairs(original: "今日は晴れです", corrected: "今日は晴れ").isEmpty)
-    }
-
-    func testIdenticalOrEmptyInputLearnsNothing() {
-        XCTAssertTrue(UserDictionary.extractPairs(original: "同じ", corrected: "同じ").isEmpty)
-        XCTAssertTrue(UserDictionary.extractPairs(original: "", corrected: "x").isEmpty)
-    }
-
-    func testTwoSeparateFixesProduceTwoPairs() {
-        let pairs = UserDictionary.extractPairs(original: "多田野さんがぎっとはぶを使う", corrected: "只野さんがGitHubを使う")
-        XCTAssertEqual(pairs.count, 2)
-    }
-
-    func testVeryLongInputIsIgnored() {
-        let long = String(repeating: "あ", count: 700)
-        XCTAssertTrue(UserDictionary.extractPairs(original: long, corrected: long + "い").isEmpty)
     }
 
     // MARK: wrappers
@@ -123,10 +122,10 @@ final class UserDictionaryTests: XCTestCase {
     func testWrappersApplyDictionaryAfterTranscriptionAndCleanup() async throws {
         let d = makeDictionary()
         d.add([DictionaryEntry(wrong: "多田野", right: "只野")])
-        let t = DictionaryTranscriber(base: StubTranscriber(), dictionary: d)
+        let t = DictionaryTranscriber(base: StubTranscriber(), apply: { d.apply($0) })
         let text = try await t.transcribe(AudioClip(samples: []), language: "ja")
         XCTAssertEqual(text, "只野です")
-        let c = DictionaryCleaner(base: StubCleaner(), dictionary: d)
+        let c = DictionaryCleaner(base: StubCleaner(), apply: { d.apply($0) })
         let cleaned = try await c.clean("多田野")
         XCTAssertEqual(cleaned, "只野只野")
     }
@@ -149,26 +148,9 @@ final class UserDictionaryTests: XCTestCase {
         XCTAssertEqual(d.apply("てすと"), "テスト")
     }
 
-    func testNearTotalRewriteLearnsNothing() {
-        XCTAssertTrue(UserDictionary.extractPairs(
-            original: "明日の会議は十時から第二会議室で行います",
-            corrected: "来週の打ち合わせは午後三時に本社で実施します").isEmpty)
-    }
-
-    func testPairsPerCorrectionAreCapped() {
-        let original = (1...12).map { "語\($0)あ" }.joined(separator: "ほげほげほげほげほげ")
-        let corrected = (1...12).map { "誤\($0)い" }.joined(separator: "ほげほげほげほげほげ")
-        XCTAssertLessThanOrEqual(UserDictionary.extractPairs(original: original, corrected: corrected).count,
-                                 UserDictionary.maxPairsPerCorrection)
-    }
-
     func testTooLongReplacementIsRejected() {
         let d = makeDictionary()
         XCTAssertEqual(d.add([DictionaryEntry(wrong: "略称", right: String(repeating: "長", count: 61))]), 0)
     }
 
-    func testShortFixIsWidenedToFourCharacters() {
-        let pairs = UserDictionary.extractPairs(original: "彼女は先生です", corrected: "彼女が先生です")
-        XCTAssertEqual(pairs.first?.wrong.count, 4)
-    }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import DictationCore
 #if canImport(FoundationModels)
 import FoundationModels
 #endif
@@ -19,8 +20,6 @@ public struct LocalCleaner: Cleaner {
         /// Also polish word choice, sentence direction and politeness (nihongo-skeleton-writing).
         case prose
 
-        /// Model-step limit. Prose rewrites more and gets more time; keep it below the pipeline's.
-        public var defaultTimeout: TimeInterval { self == .prose ? 4.0 : 2.0 }
         /// Minimum share of output characters found in order in the reference (see `similarity`).
         var minimumSimilarity: Double { self == .prose ? 0.5 : 0.7 }
         var lengthRatio: ClosedRange<Double> { self == .prose ? 0.6...1.4 : 0.5...1.5 }
@@ -30,9 +29,10 @@ public struct LocalCleaner: Cleaner {
     public let style: Style
     private let refiner: Refiner?
 
-    public init(style: Style = .filler, timeout: TimeInterval? = nil) {
+    /// `timeout` is the model-step limit; take it from `CleanupPolicy.modelTimeout`.
+    public init(style: Style = .filler, timeout: TimeInterval) {
         self.style = style
-        self.timeout = timeout ?? style.defaultTimeout
+        self.timeout = timeout
         self.refiner = Self.foundationModelsRefiner(style: style)
     }
 

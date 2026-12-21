@@ -1,57 +1,6 @@
 import Foundation
 
-/// Recorded audio: 16 kHz, mono, Float32 samples in [-1, 1].
-public struct AudioClip: Sendable {
-    public let samples: [Float]
-    public let sampleRate: Double  // always 16_000
-    public var duration: TimeInterval { Double(samples.count) / sampleRate }
-    public init(samples: [Float], sampleRate: Double = 16_000) {
-        self.samples = samples
-        self.sampleRate = sampleRate
-    }
-}
-
-/// Speech-to-text. Implementations: WhisperKitTranscriber (default). Cloud variants may follow.
-public protocol Transcriber: Sendable {
-    /// Load models etc. Safe to call repeatedly.
-    func prepare() async throws
-    func transcribe(_ clip: AudioClip, language: String?) async throws -> String
-}
-
-/// Text cleanup (filler removal, punctuation). Must never throw away the input:
-/// callers fall back to the raw text on error/timeout.
-public protocol Cleaner: Sendable {
-    func clean(_ text: String) async throws -> String
-    /// Called just before the transcription whose result will be cleaned, so a model-backed
-    /// cleaner can warm up while the speech is being recognized. Must return quickly.
-    func prepare()
-}
-
-extension Cleaner {
-    public func prepare() {}
-}
-
-/// Inserts text into the frontmost app.
-public enum InsertOutcome: Sendable, Equatable {
-    case pasted
-    /// Paste was not possible (e.g. Secure Input). Text was left on the clipboard.
-    case leftOnClipboard(reason: String)
-}
-
-public protocol TextInserter: Sendable {
-    func insert(_ text: String) async -> InsertOutcome
-}
-
-/// Push-to-talk events delivered on the main actor.
-public enum HotkeyEvent: Sendable { case pressed, released }
-
-/// Permission state shown in the menu.
-public enum PermissionKind: String, CaseIterable, Sendable {
-    case microphone, accessibility, inputMonitoring
-}
-public enum PermissionStatus: Sendable, Equatable { case granted, denied, notDetermined }
-
-/// One JSONL record per dictation. Written by Metrics.
+/// One JSONL record per dictation. Written by the metrics sink.
 public struct DictationMetric: Codable, Sendable {
     public var timestamp: Date
     public var audioSeconds: Double

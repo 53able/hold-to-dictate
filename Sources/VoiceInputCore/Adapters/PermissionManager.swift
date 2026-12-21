@@ -1,3 +1,4 @@
+import DictationCore
 import AppKit
 import ApplicationServices
 import AVFoundation

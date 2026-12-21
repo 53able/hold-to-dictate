@@ -4,7 +4,7 @@ import Foundation
 /// transcribed and cleaned while the key is still held.
 ///
 /// A boundary is reported once the audio since the previous boundary contains speech (at least
-/// `WhisperKitTranscriber.minimumActiveFrames` 30 ms frames at or above the shared silence
+/// `SpeechGate.minimumActiveFrames` 30 ms frames at or above the shared silence
 /// threshold, so a single click is not speech) followed by `pauseDuration` of consecutive silent
 /// frames. The boundary lies inside that pause, `tailPadding` after the last speech frame: the
 /// speech keeps a short silent tail and the next segment starts with the rest of the pause.
@@ -34,8 +34,8 @@ public struct SegmentPlanner: Sendable {
     /// above the transcriber's 0.3 s minimum so no speech is dropped as "too short".
     public var minimumSegmentDuration: TimeInterval
 
-    static let frameLength = WhisperKitTranscriber.frameLength
-    static let sampleRate = Double(SampleBuffer.sampleRate)
+    static let frameLength = SpeechGate.frameLength
+    static let sampleRate: Double = 16_000  // same value as SampleBuffer.sampleRate (Adapters)
 
     public init(pauseDuration: TimeInterval = 0.6, tailPadding: TimeInterval = 0.2,
                 minimumSegmentDuration: TimeInterval = 0.5) {
@@ -57,14 +57,14 @@ public struct SegmentPlanner: Sendable {
         while scan.nextFrame + frame <= samples.count {
             let start = scan.nextFrame
             scan.nextFrame += frame
-            if WhisperKitTranscriber.rms(samples[start..<(start + frame)]) >= WhisperKitTranscriber.silenceRMSThreshold {
+            if SpeechGate.rms(samples[start..<(start + frame)]) >= SpeechGate.silenceRMSThreshold {
                 scan.activeFrames += 1
                 scan.silentFrames = 0
                 continue
             }
             if scan.silentFrames == 0 { scan.silenceStart = start }
             scan.silentFrames += 1
-            guard scan.activeFrames >= WhisperKitTranscriber.minimumActiveFrames,
+            guard scan.activeFrames >= SpeechGate.minimumActiveFrames,
                   scan.silentFrames >= pauseFrames else { continue }
             let boundary = scan.silenceStart + padding
             guard boundary - scan.segmentStart >= minimumLength else { continue }
@@ -83,7 +83,7 @@ public struct SegmentPlanner: Sendable {
         let pauseFrames = max(1, Int((pauseDuration * Self.sampleRate / Double(frame)).rounded()))
         let delayFrames = max(1, Int((delay * Self.sampleRate / Double(frame)).rounded()))
         let padding = min(Int(tailPadding * Self.sampleRate), pauseFrames * frame / 2)
-        guard scan.activeFrames >= WhisperKitTranscriber.minimumActiveFrames,
+        guard scan.activeFrames >= SpeechGate.minimumActiveFrames,
               scan.silentFrames >= delayFrames, scan.silentFrames < pauseFrames,
               padding <= scan.silentFrames * frame else { return nil }
         let end = scan.silenceStart + padding

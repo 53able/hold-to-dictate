@@ -1,4 +1,5 @@
 import XCTest
+@testable import DictationCore
 @testable import VoiceInputCore
 
 private struct TestError: Error, LocalizedError {
@@ -695,5 +696,91 @@ final class DictationPipelineTests: XCTestCase {
 
         XCTAssertEqual(transcriber.callCount, 2, "the speculation plus one whole pass, not a tail pass and a repeat")
         XCTAssertTrue(metrics.records.first?.outcome.hasPrefix("error:") == true)
+    }
+
+    // MARK: - Settings
+
+    func testApplyReplacesTheSettings() {
+        let pipeline = makePipeline(cleanupEnabled: true, timeout: 3.0, incremental: true)
+        let other = FakeCleaner(.returns("unused"))
+        pipeline.apply(DictationSettings(isCleanupEnabled: false, cleaner: other, cleanerTimeout: 1.5,
+                                         incrementalEnabled: false))
+
+        XCTAssertFalse(pipeline.isCleanupEnabled)
+        XCTAssertTrue((pipeline.cleaner as? FakeCleaner) === other)
+        XCTAssertEqual(pipeline.cleanerTimeout, 1.5)
+        XCTAssertFalse(pipeline.incrementalEnabled)
+        XCTAssertFalse(pipeline.settings.isCleanupEnabled)
+        XCTAssertEqual(pipeline.settings.cleanerTimeout, 1.5)
+        XCTAssertFalse(pipeline.settings.incrementalEnabled)
+    }
+
+    /// Incremental mode captures the cleanup settings when the recording starts.
+    private func dictateIncrementally(_ pipeline: DictationPipeline) async {
+        pipeline.handle(.pressed)
+        pipeline.scanForSegments()
+        pipeline.handle(.released)
+        await pipeline.waitUntilIdle()
+    }
+
+    func testCleanerAppliedWhileRecordingTakesEffectFromTheNextRecording() async {
+        let first = FakeCleaner(.custom { $0 + "。" })
+        let second = FakeCleaner(.custom { $0 + "！" })
+        let pipeline = makeIncrementalPipeline(cleaner: first)
+        pipeline.handle(.pressed)
+        var settings = pipeline.settings
+        settings.cleaner = second
+        pipeline.apply(settings)
+        pipeline.scanForSegments()
+        pipeline.handle(.released)
+        await pipeline.waitUntilIdle()
+
+        XCTAssertEqual(inserter.inserted, ["今日は。晴れです。"], "the recording in progress keeps its cleaner")
+        XCTAssertEqual(first.callCount, 2)
+        XCTAssertEqual(second.callCount, 0)
+
+        await dictateIncrementally(pipeline)
+        XCTAssertEqual(inserter.inserted.count, 2)
+        XCTAssertEqual(first.callCount, 2)
+        XCTAssertEqual(second.callCount, 2)
+    }
+
+    func testCleanupDisabledWhileRecordingTakesEffectFromTheNextRecording() async {
+        let cleaner = FakeCleaner(.custom { $0 + "。" })
+        let pipeline = makeIncrementalPipeline(cleaner: cleaner)
+        pipeline.handle(.pressed)
+        var settings = pipeline.settings
+        settings.isCleanupEnabled = false
+        pipeline.apply(settings)
+        pipeline.scanForSegments()
+        pipeline.handle(.released)
+        await pipeline.waitUntilIdle()
+
+        XCTAssertEqual(inserter.inserted, ["今日は。晴れです。"], "the recording in progress stays cleaned")
+        XCTAssertEqual(metrics.records.first?.cleanerUsed, true)
+
+        await dictateIncrementally(pipeline)
+        XCTAssertEqual(metrics.records.count, 2)
+        XCTAssertEqual(metrics.records.last?.cleanerUsed, false)
+        XCTAssertEqual(cleaner.callCount, 2, "not called for the second recording")
+    }
+
+    func testIncrementalDisabledWhileRecordingTakesEffectFromTheNextRecording() async {
+        let pipeline = makeIncrementalPipeline()
+        pipeline.handle(.pressed)
+        var settings = pipeline.settings
+        settings.incrementalEnabled = false
+        pipeline.apply(settings)
+        pipeline.scanForSegments()
+        pipeline.handle(.released)
+        await pipeline.waitUntilIdle()
+
+        XCTAssertEqual(inserter.inserted, ["今日は。晴れです。"], "the recording in progress stays incremental")
+        XCTAssertEqual(metrics.records.first?.segmentCount, 2)
+
+        await dictateIncrementally(pipeline)
+
+        XCTAssertEqual(inserter.inserted.last, "全体。")
+        XCTAssertEqual(metrics.records.last?.segmentCount, 1)
     }
 }

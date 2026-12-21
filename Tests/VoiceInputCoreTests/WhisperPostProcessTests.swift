@@ -1,4 +1,5 @@
 import XCTest
+@testable import DictationCore
 @testable import VoiceInputCore
 
 final class WhisperPostProcessTests: XCTestCase {
@@ -41,15 +42,15 @@ final class WhisperPostProcessTests: XCTestCase {
     // MARK: - Silence gate
 
     func testRMS() {
-        XCTAssertEqual(WhisperKitTranscriber.rms([]), 0)
-        XCTAssertEqual(WhisperKitTranscriber.rms([0.5, -0.5, 0.5, -0.5]), 0.5, accuracy: 1e-6)
+        XCTAssertEqual(SpeechGate.rms([]), 0)
+        XCTAssertEqual(SpeechGate.rms([0.5, -0.5, 0.5, -0.5]), 0.5, accuracy: 1e-6)
     }
 
     func testSilenceGate() {
-        XCTAssertTrue(WhisperKitTranscriber.isSilent([Float](repeating: 0, count: 16_000)))
-        XCTAssertTrue(WhisperKitTranscriber.isSilent([Float](repeating: 0.0005, count: 16_000)))
-        XCTAssertFalse(WhisperKitTranscriber.isSilent([Float](repeating: 0.02, count: 16_000)))
-        XCTAssertFalse(WhisperKitTranscriber.isSilent([Float](repeating: 0.005, count: 16_000)))
+        XCTAssertTrue(SpeechGate.isSilent([Float](repeating: 0, count: 16_000)))
+        XCTAssertTrue(SpeechGate.isSilent([Float](repeating: 0.0005, count: 16_000)))
+        XCTAssertFalse(SpeechGate.isSilent([Float](repeating: 0.02, count: 16_000)))
+        XCTAssertFalse(SpeechGate.isSilent([Float](repeating: 0.005, count: 16_000)))
     }
 
     func testSilentClipReturnsEmptyWithoutLoadingModel() async throws {
@@ -87,27 +88,27 @@ final class WhisperPostProcessTests: XCTestCase {
         // but the speech frames are clearly above the threshold.
         var samples = [Float](repeating: 0, count: 16_000 * 30)
         for i in 0..<16_000 { samples[16_000 * 10 + i] = i % 2 == 0 ? 0.01 : -0.01 }
-        XCTAssertLessThan(WhisperKitTranscriber.rms(samples), WhisperKitTranscriber.silenceRMSThreshold)
-        XCTAssertFalse(WhisperKitTranscriber.isSilent(samples))
+        XCTAssertLessThan(SpeechGate.rms(samples), SpeechGate.silenceRMSThreshold)
+        XCTAssertFalse(SpeechGate.isSilent(samples))
     }
 
     func testSingleClickIsStillSilent() {
         var samples = [Float](repeating: 0, count: 16_000)
-        for i in 0..<WhisperKitTranscriber.frameLength { samples[4_000 + i] = 0.5 }  // one loud frame
-        XCTAssertTrue(WhisperKitTranscriber.isSilent(samples))
+        for i in 0..<SpeechGate.frameLength { samples[4_000 + i] = 0.5 }  // one loud frame
+        XCTAssertTrue(SpeechGate.isSilent(samples))
     }
 
     func testPartialTrailingFrameIsHandled() {
-        let samples = [Float](repeating: 0.05, count: WhisperKitTranscriber.frameLength * 3 + 7)
-        XCTAssertFalse(WhisperKitTranscriber.isSilent(samples))
-        XCTAssertTrue(WhisperKitTranscriber.isSilent([]))
+        let samples = [Float](repeating: 0.05, count: SpeechGate.frameLength * 3 + 7)
+        XCTAssertFalse(SpeechGate.isSilent(samples))
+        XCTAssertTrue(SpeechGate.isSilent([]))
     }
 
     func testJoinDictationSegmentsInsertsCommaOnlyAtUnpunctuatedJapaneseJunction() {
-        XCTAssertEqual(WhisperKitTranscriber.joinDictationSegments(["共有します", "リリースは完了です。"]), "共有します、リリースは完了です。")
-        XCTAssertEqual(WhisperKitTranscriber.joinDictationSegments(["共有します。", "次です。"]), "共有します。次です。")
-        XCTAssertEqual(WhisperKitTranscriber.joinDictationSegments(["hello", "world"]), "hello world")
-        XCTAssertEqual(WhisperKitTranscriber.joinDictationSegments(["共有します", "", "  "]), "共有します")
-        XCTAssertEqual(WhisperKitTranscriber.joinDictationSegments(["API", "を使います"]), "APIを使います")
+        XCTAssertEqual(TranscriptJoiner.joinDictationSegments(["共有します", "リリースは完了です。"]), "共有します、リリースは完了です。")
+        XCTAssertEqual(TranscriptJoiner.joinDictationSegments(["共有します。", "次です。"]), "共有します。次です。")
+        XCTAssertEqual(TranscriptJoiner.joinDictationSegments(["hello", "world"]), "hello world")
+        XCTAssertEqual(TranscriptJoiner.joinDictationSegments(["共有します", "", "  "]), "共有します")
+        XCTAssertEqual(TranscriptJoiner.joinDictationSegments(["API", "を使います"]), "APIを使います")
     }
 }

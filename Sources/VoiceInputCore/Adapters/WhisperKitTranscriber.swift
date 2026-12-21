@@ -1,4 +1,5 @@
 import Foundation
+import DictationCore
 import WhisperKit
 
 /// On-device speech-to-text backed by WhisperKit.
@@ -20,45 +21,13 @@ public final class WhisperKitTranscriber: Transcriber, @unchecked Sendable {
     public func transcribe(_ clip: AudioClip, language: String?) async throws -> String {
         guard clip.duration >= Self.minimumDuration else { return "" }
         // Whisper hallucinates fluent Japanese ("ご視聴ありがとうございました") on silence.
-        guard !Self.isSilent(clip.samples) else { return "" }
+        guard !SpeechGate.isSilent(clip.samples) else { return "" }
         let segments = try await engine.transcribe(clip.samples, language: language ?? "ja")
         let text = Self.postProcess(segments: segments)
         return Self.isKnownHallucination(text) ? "" : text
     }
 
-    // MARK: - Silence gate and hallucination filter (pure, unit-testable)
-
-    /// A 30 ms frame with RMS below this is treated as silent. Conservative: speech is typically
-    /// 0.02-0.1 and quiet room noise 0.001-0.005, so only near-digital silence is skipped.
-    static let silenceRMSThreshold: Float = 0.002
-    /// Frame length for the gate (30 ms at 16 kHz).
-    static let frameLength = 480
-    /// Speech needs at least this many frames (90 ms) above the threshold; one click is not speech.
-    static let minimumActiveFrames = 3
-
-    /// Generic so callers can pass a frame slice without copying it into a new array.
-    static func rms<C: Collection>(_ samples: C) -> Float where C.Element == Float {
-        guard !samples.isEmpty else { return 0 }
-        var sum: Float = 0
-        for s in samples { sum += s * s }
-        return (sum / Float(samples.count)).squareRoot()
-    }
-
-    /// Judged per 30 ms frame, not over the whole clip: a long hold with only a second of quiet
-    /// speech has a tiny whole-clip RMS but still contains speech frames.
-    static func isSilent(_ samples: [Float], threshold: Float = silenceRMSThreshold) -> Bool {
-        var active = 0
-        var start = 0
-        while start < samples.count {
-            let end = min(start + frameLength, samples.count)
-            if rms(Array(samples[start..<end])) >= threshold {
-                active += 1
-                if active >= minimumActiveFrames { return false }
-            }
-            start = end
-        }
-        return true
-    }
+    // MARK: - Hallucination filter (pure, unit-testable)
 
     private static let hallucinationPhrases: Set<String> = [
         "ご視聴ありがとうございました",
@@ -87,42 +56,7 @@ public final class WhisperKitTranscriber: Transcriber, @unchecked Sendable {
     /// A single space is inserted only between two ASCII-adjacent characters (English words);
     /// CJK text is joined without spaces.
     static func postProcess(segments: [String]) -> String {
-        join(segments.map(stripSpecialTokens))
-    }
-
-    /// Trims each part, skips empty ones, and joins with a space only between two ASCII-adjacent
-    /// characters. Also used to join incrementally processed dictation segments.
-    static func join(_ parts: [String]) -> String {
-        var result = ""
-        for part in parts {
-            let cleaned = part.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !cleaned.isEmpty else { continue }
-            if let last = result.last, let first = cleaned.first, last.isASCII, first.isASCII {
-                result += " "
-            }
-            result += cleaned
-        }
-        return result
-    }
-
-    /// Joins text from separately processed dictation segments. A segment boundary is a pause of
-    /// `pauseDuration` or more, so when neither side carries punctuation at a non-ASCII junction a
-    /// "、" is inserted: without it two clauses would run together ("共有しますリリースは").
-    static func joinDictationSegments(_ parts: [String]) -> String {
-        var result = ""
-        for part in parts {
-            let cleaned = part.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !cleaned.isEmpty else { continue }
-            if let last = result.last, let first = cleaned.first {
-                if last.isASCII, first.isASCII {
-                    result += " "
-                } else if !last.isPunctuation, !first.isPunctuation, !last.isASCII, !first.isASCII {
-                    result += "、"
-                }
-            }
-            result += cleaned
-        }
-        return result
+        TranscriptJoiner.join(segments.map(stripSpecialTokens))
     }
 
     static func stripSpecialTokens(_ text: String) -> String {

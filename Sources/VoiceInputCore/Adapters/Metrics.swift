@@ -1,4 +1,5 @@
 import Foundation
+import DictationCore
 
 public struct MetricsSummary: Sendable {
     public var p50ReleaseToOutputMs: Double?
@@ -72,3 +73,5 @@ public final class Metrics: @unchecked Sendable {
         return sorted[min(max(rank, 1), sorted.count) - 1]
     }
 }
+
+extension Metrics: MetricsSink {}

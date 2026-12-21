@@ -1,4 +1,5 @@
 import XCTest
+@testable import DictationCore
 @testable import VoiceInputCore
 
 final class SegmentPlannerTests: XCTestCase {

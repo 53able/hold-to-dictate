@@ -11,10 +11,18 @@ let package = Package(
         .package(url: "https://github.com/argmaxinc/WhisperKit.git", from: "1.2.0"),
     ],
     targets: [
-        // All app logic lives here so it is unit-testable.
+        // Domain + Application: no external dependencies (no WhisperKit, no AppKit).
+        .target(
+            name: "DictationCore",
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
+        // Adapters + UI: concrete implementations of the DictationCore ports.
         .target(
             name: "VoiceInputCore",
-            dependencies: [.product(name: "WhisperKit", package: "WhisperKit")],
+            dependencies: [
+                "DictationCore",
+                .product(name: "WhisperKit", package: "WhisperKit"),
+            ],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         // Thin executable: main.swift only. Bundled into HoldToDictate.app by Scripts/build-app.sh.
@@ -25,7 +33,7 @@ let package = Package(
         ),
         .testTarget(
             name: "VoiceInputCoreTests",
-            dependencies: ["VoiceInputCore"],
+            dependencies: ["DictationCore", "VoiceInputCore"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
     ]

@@ -10,7 +10,7 @@ struct OperationTimeoutError: Error, LocalizedError {
 /// cancelled (the timer when the operation wins, the operation when the timer wins).
 /// Cancelling the caller also cancels the operation and throws `CancellationError`, so a
 /// discarded dictation segment does not keep the speech model busy.
-func raceWithTimeout<T: Sendable>(
+public func raceWithTimeout<T: Sendable>(
     seconds: TimeInterval,
     operation: @escaping @Sendable () async throws -> T
 ) async throws -> T {

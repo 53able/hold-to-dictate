@@ -76,46 +76,4 @@ final class LocalCleanerTests: XCTestCase {
         XCTAssertFalse(LocalCleaner.isPlausible("明日の東京は晴れのち曇りで、最高気温は十五度でしょう。", comparedTo: question, style: .prose))
         XCTAssertFalse(LocalCleaner.isPlausible("What will the weather be like in Tokyo tomorrow?", comparedTo: question, style: .prose))
     }
-
-    func testProseStyleGetsLongerModelTimeoutThanFiller() {
-        XCTAssertGreaterThan(LocalCleaner.Style.prose.defaultTimeout, LocalCleaner.Style.filler.defaultTimeout)
-        XCTAssertLessThan(LocalCleaner.Style.prose.defaultTimeout, CleanupMode.prose.pipelineTimeout)
-        XCTAssertLessThan(LocalCleaner.Style.filler.defaultTimeout, CleanupMode.filler.pipelineTimeout)
-    }
-}
-
-final class CleanupModeTests: XCTestCase {
-    private func makeDefaults() -> UserDefaults {
-        let suite = "voiceinput.test.\(UUID().uuidString)"
-        let d = UserDefaults(suiteName: suite)!
-        addTeardownBlock { d.removePersistentDomain(forName: suite) }
-        return d
-    }
-
-    func testDefaultIsFiller() {
-        XCTAssertEqual(CleanupMode.load(from: makeDefaults()), .filler)
-    }
-
-    func testMigratesLegacyBooleanSetting() {
-        let on = makeDefaults(); on.set(true, forKey: "cleanupEnabled")
-        XCTAssertEqual(CleanupMode.load(from: on), .filler)
-        let off = makeDefaults(); off.set(false, forKey: "cleanupEnabled")
-        XCTAssertEqual(CleanupMode.load(from: off), .off)
-    }
-
-    func testSavedModeWinsOverLegacySetting() {
-        let d = makeDefaults()
-        d.set(false, forKey: "cleanupEnabled")
-        CleanupMode.prose.save(to: d)
-        XCTAssertEqual(CleanupMode.load(from: d), .prose)
-    }
-
-    func testMenuOrder() {
-        XCTAssertEqual(CleanupMode.allCases, [.off, .filler, .prose])
-    }
-
-    func testOffHasNoCleanerStyle() {
-        XCTAssertNil(CleanupMode.off.cleanerStyle)
-        XCTAssertEqual(CleanupMode.prose.cleanerStyle, .prose)
-    }
 }

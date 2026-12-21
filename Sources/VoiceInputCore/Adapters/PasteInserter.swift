@@ -1,3 +1,4 @@
+import DictationCore
 import AppKit
 import Carbon.HIToolbox
 import CoreGraphics
