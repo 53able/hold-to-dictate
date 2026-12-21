@@ -3,6 +3,7 @@
 # Signing with a stable identity keeps TCC permissions (mic/accessibility/input monitoring)
 # across rebuilds. Set SIGN_IDENTITY to override; default is the first "Apple Development" identity,
 # falling back to ad-hoc ("-"), which WILL reset permissions on every rebuild.
+# Set APP_VERSION (e.g. 1.2.3) to stamp CFBundleShortVersionString/CFBundleVersion in the built app only.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 CONFIG="${CONFIG:-release}"
@@ -13,6 +14,10 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN/VoiceInput" "$APP/Contents/MacOS/VoiceInput"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
+if [ -n "${APP_VERSION:-}" ]; then
+  [[ "$APP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "invalid APP_VERSION: $APP_VERSION" >&2; exit 1; }
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" -c "Set :CFBundleVersion $APP_VERSION" "$APP/Contents/Info.plist"
+fi
 # Copy SwiftPM resource bundles (e.g. WhisperKit) if any.
 shopt -s nullglob
 for b in "$BIN"/*.bundle; do cp -R "$b" "$APP/Contents/Resources/"; done

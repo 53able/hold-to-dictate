@@ -5,3 +5,5 @@
 .omc/
 .swiftpm/
 build/
+dist/
+node_modules/
