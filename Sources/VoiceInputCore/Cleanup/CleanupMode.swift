@@ -3,9 +3,9 @@ import Foundation
 /// How dictated text is cleaned before it is inserted. Chosen from the menu and persisted.
 public enum CleanupMode: String, CaseIterable, Sendable {
     case off
-    /// Deterministic rule-based filler removal only. No model call, so it adds no wait (default).
+    /// Deterministic rule-based filler removal only. No model call, so it adds no wait.
     case rule
-    /// Rules plus on-device AI refinement of fillers and punctuation (adds roughly 0.7-1.5 s).
+    /// Rules plus on-device AI refinement of fillers and punctuation (adds roughly 0.7-1.5 s). Default.
     case filler
     /// Filler removal plus word choice, sentence direction and politeness (nihongo-skeleton-writing).
     case prose
@@ -13,8 +13,8 @@ public enum CleanupMode: String, CaseIterable, Sendable {
     public var menuTitle: String {
         switch self {
         case .off: return "整形なし"
-        case .rule: return "ルール整形（高速・既定）"
-        case .filler: return "フィラー整形（AI）"
+        case .rule: return "ルール整形（高速）"
+        case .filler: return "フィラー整形（AI・既定）"
         case .prose: return "文章整形 (nihongo-skeleton-writing)"
         }
     }
@@ -41,7 +41,7 @@ public enum CleanupMode: String, CaseIterable, Sendable {
     public static func load(from defaults: UserDefaults = .standard) -> CleanupMode {
         if let raw = defaults.string(forKey: "cleanupMode"), let mode = CleanupMode(rawValue: raw) { return mode }
         if defaults.object(forKey: "cleanupEnabled") != nil { return defaults.bool(forKey: "cleanupEnabled") ? .filler : .off }
-        return .rule
+        return .filler
     }
 
     public func save(to defaults: UserDefaults = .standard) { defaults.set(rawValue, forKey: "cleanupMode") }

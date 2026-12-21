@@ -92,8 +92,8 @@ final class CleanupModeTests: XCTestCase {
         return d
     }
 
-    func testDefaultIsRuleOnly() {
-        XCTAssertEqual(CleanupMode.load(from: makeDefaults()), .rule)
+    func testDefaultIsFiller() {
+        XCTAssertEqual(CleanupMode.load(from: makeDefaults()), .filler)
     }
 
     func testMigratesLegacyBooleanSetting() {
