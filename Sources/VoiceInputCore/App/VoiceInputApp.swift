@@ -18,7 +18,7 @@ public enum VoiceInputApp {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let permissions = PermissionManager()
     private let hotkey = HotkeyMonitor()
-    private let transcriber = WhisperKitTranscriber()
+    private let transcriber = WhisperKitTranscriber(model: SpeechModel.load().whisperKitName)
     private let dictionary = UserDictionary()
     private let metricsURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Logs/VoiceInput/metrics.jsonl")
@@ -30,6 +30,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let notificationItem = NSMenuItem()
     private var cleanupItems: [CleanupMode: NSMenuItem] = [:]
     private var cleanupMode = CleanupMode.load()
+    /// The model chosen in the menu; `transcriber` was created with the one stored at launch.
+    private var speechModel = SpeechModel.load()
+    private let launchSpeechModel = SpeechModel.load()
+    private var speechModelItems: [SpeechModel: NSMenuItem] = [:]
     private let incrementalItem = NSMenuItem()
     private static let incrementalKey = "incrementalEnabled"
     private var permissionItems: [PermissionKind: NSMenuItem] = [:]
@@ -132,6 +136,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         cleanupParent.submenu = cleanupMenu
         menu.addItem(cleanupParent)
 
+        let modelParent = NSMenuItem(title: "音声認識モデル（次回起動時に反映）", action: nil, keyEquivalent: "")
+        let modelMenu = NSMenu()
+        for model in SpeechModel.allCases {
+            let item = NSMenuItem(title: model.menuTitle, action: #selector(speechModelSelected(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = model.rawValue
+            speechModelItems[model] = item
+            modelMenu.addItem(item)
+        }
+        modelParent.submenu = modelMenu
+        menu.addItem(modelParent)
+
         incrementalItem.title = "先行処理（高速）"
         incrementalItem.action = #selector(toggleIncremental)
         incrementalItem.target = self
@@ -178,6 +194,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func refreshStatus() {
         for (mode, item) in cleanupItems { item.state = mode == cleanupMode ? .on : .off }
+        for (model, item) in speechModelItems { item.state = model == speechModel ? .on : .off }
         incrementalItem.state = pipeline.incrementalEnabled ? .on : .off
 
         let symbol: String
@@ -327,6 +344,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pipeline.cleaner = DictionaryCleaner(base: mode.makeCleaner(), dictionary: dictionary)
         pipeline.cleanerTimeout = mode.pipelineTimeout
         if let style = mode.cleanerStyle { LocalCleaner.prewarm(style: style) }
+        refreshStatus()
+    }
+
+    /// The model is loaded once at launch, so the choice is stored and applies after a restart.
+    @objc private func speechModelSelected(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let model = SpeechModel(rawValue: raw) else { return }
+        speechModel = model
+        model.save()
+        if model != launchSpeechModel {
+            showNotice("音声認識モデルを変更しました。アプリを再起動すると反映されます")
+        }
         refreshStatus()
     }
 
