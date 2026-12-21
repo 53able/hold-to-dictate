@@ -13,8 +13,8 @@ module.exports = {
       "@semantic-release/github",
       {
         assets: [
-          { path: "dist/VoiceInput-*-macos.zip", label: "VoiceInput (macOS, ad-hoc signed)" },
-          { path: "dist/VoiceInput-*-macos.zip.sha256", label: "SHA-256" },
+          { path: "dist/HoldToDictate-*-macos.zip", label: "HoldToDictate (macOS, ad-hoc signed)" },
+          { path: "dist/HoldToDictate-*-macos.zip.sha256", label: "SHA-256" },
         ],
       },
     ],

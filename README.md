@@ -1,6 +1,6 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# VoiceInput
+# hold-to-dictate
 
 Option+Space を押している間だけ録音し、認識・整形したテキストをフォーカス中のアプリへ貼り付ける macOS メニューバー常駐アプリ。音声認識は WhisperKit によるローカル処理で、音声は外部へ送信しない。
 
@@ -18,8 +18,8 @@ Option+Space を押している間だけ録音し、認識・整形したテキ�
 ## ビルド
 
 ```sh
-Scripts/build-app.sh          # build/VoiceInput.app を生成して署名
-open build/VoiceInput.app
+Scripts/build-app.sh          # build/HoldToDictate.app を生成して署名
+open build/HoldToDictate.app
 ```
 
 署名: 既定ではキーチェーン内の最初の "Apple Development" 証明書を使う。`SIGN_IDENTITY` で上書きできる。証明書が無いと ad-hoc 署名になり、再ビルドのたびに macOS の権限（TCC）が外れる。権限を維持するには固定の "Apple Development" 証明書で署名すること。
@@ -100,7 +100,7 @@ jq -s '[.[].releaseToOutputMs] | sort | {p50: .[length*0.5|floor], p95: .[length
 
 ## リリース
 
-`main` への push で GitHub Actions（`.github/workflows/release.yml`）が `swift test` を実行し、成功すると [semantic-release](https://semantic-release.org) が次のバージョンを決めて Release を作ります。Release にはビルド済みの `VoiceInput-<version>-macos.zip` と SHA-256 ファイルが添付されます。
+`main` への push で GitHub Actions（`.github/workflows/release.yml`）が `swift test` を実行し、成功すると [semantic-release](https://semantic-release.org) が次のバージョンを決めて Release を作ります。Release にはビルド済みの `HoldToDictate-<version>-macos.zip` と SHA-256 ファイルが添付されます。
 
 コミットメッセージは Conventional Commits に従います。
 
@@ -113,7 +113,7 @@ jq -s '[.[].releaseToOutputMs] | sort | {p50: .[length*0.5|floor], p95: .[length
 
 配布物は ad-hoc 署名です（Apple Developer ID での署名・公証はしていません）。
 
-- ダウンロードした `.app` は Gatekeeper に止められます。展開後に `xattr -cr VoiceInput.app` を実行するか、右クリックの「開く」で起動します。
+- ダウンロードした `.app` は Gatekeeper に止められます。展開後に `xattr -cr HoldToDictate.app` を実行するか、右クリックの「開く」で起動します。
 - 署名がバージョンごとに変わるため、更新のたびにマイク・アクセシビリティ・入力監視の権限を再度許可する必要があります。
 - リポジトリが private の間は、Release の添付物のダウンロードに GitHub の認証が必要です。
 - ローカルで配布物を作るには `Scripts/package-release.sh <version>` を実行します（`dist/` に出力）。

@@ -2,10 +2,10 @@
 import PackageDescription
 
 let package = Package(
-    name: "voice-input",
+    name: "hold-to-dictate",
     platforms: [.macOS(.v14)],
     products: [
-        .executable(name: "VoiceInput", targets: ["VoiceInput"]),
+        .executable(name: "HoldToDictate", targets: ["HoldToDictate"]),
     ],
     dependencies: [
         .package(url: "https://github.com/argmaxinc/WhisperKit.git", from: "1.2.0"),
@@ -17,9 +17,9 @@ let package = Package(
             dependencies: [.product(name: "WhisperKit", package: "WhisperKit")],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
-        // Thin executable: main.swift only. Bundled into VoiceInput.app by Scripts/build-app.sh.
+        // Thin executable: main.swift only. Bundled into HoldToDictate.app by Scripts/build-app.sh.
         .executableTarget(
-            name: "VoiceInput",
+            name: "HoldToDictate",
             dependencies: ["VoiceInputCore"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),

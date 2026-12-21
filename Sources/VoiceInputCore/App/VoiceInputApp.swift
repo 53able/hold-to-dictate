@@ -193,7 +193,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         stateItem.title = text
         if let button = statusItem.button {
-            button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "VoiceInput")
+            button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "HoldToDictate")
             button.image?.isTemplate = true
             button.contentTintColor = tint
         }
