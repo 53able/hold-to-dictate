@@ -30,6 +30,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let notificationItem = NSMenuItem()
     private var cleanupItems: [CleanupMode: NSMenuItem] = [:]
     private var cleanupMode = CleanupMode.load()
+    private let incrementalItem = NSMenuItem()
+    private static let incrementalKey = "incrementalEnabled"
     private var permissionItems: [PermissionKind: NSMenuItem] = [:]
 
     private var modelReady = false
@@ -48,6 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             inserter: PasteInserter(),
             metrics: Metrics(fileURL: metricsURL),
             isCleanupEnabled: cleanupMode != .off,
+            incrementalEnabled: UserDefaults.standard.object(forKey: Self.incrementalKey) as? Bool ?? true,
             cleanerTimeout: cleanupMode.pipelineTimeout,
             startBlocker: { [weak self] in self?.recordingBlocker() },
             notify: { [weak self] message in self?.showNotice(message) }
@@ -56,8 +59,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         hotkey.onEvent = { [weak self] event in
             guard let self else { return }
-            // Recording + transcription take long enough to overlap the model warm-up, so the
-            // cleanup step starts warm even after the app was idle.
+            // Loads the cleanup model early. Its warmth lasts only a few seconds (measured), so the
+            // pipeline warms it again right before each transcription (`Cleaner.prepare`).
             if event == .pressed, let style = self.cleanupMode.cleanerStyle { LocalCleaner.prewarm(style: style) }
             self.pipeline.handle(event)
         }
@@ -129,6 +132,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         cleanupParent.submenu = cleanupMenu
         menu.addItem(cleanupParent)
 
+        incrementalItem.title = "先行処理（高速）"
+        incrementalItem.action = #selector(toggleIncremental)
+        incrementalItem.target = self
+        menu.addItem(incrementalItem)
+
         let correctItem = NSMenuItem(title: "直前の入力を訂正…", action: #selector(correctLastInput), keyEquivalent: "")
         correctItem.target = self
         menu.addItem(correctItem)
@@ -170,6 +178,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func refreshStatus() {
         for (mode, item) in cleanupItems { item.state = mode == cleanupMode ? .on : .off }
+        incrementalItem.state = pipeline.incrementalEnabled ? .on : .off
 
         let symbol: String
         var tint: NSColor?
@@ -318,6 +327,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pipeline.cleaner = DictionaryCleaner(base: mode.makeCleaner(), dictionary: dictionary)
         pipeline.cleanerTimeout = mode.pipelineTimeout
         if let style = mode.cleanerStyle { LocalCleaner.prewarm(style: style) }
+        refreshStatus()
+    }
+
+    /// Takes effect from the next recording; one already in progress keeps its mode.
+    @objc private func toggleIncremental() {
+        pipeline.incrementalEnabled.toggle()
+        UserDefaults.standard.set(pipeline.incrementalEnabled, forKey: Self.incrementalKey)
         refreshStatus()
     }
 

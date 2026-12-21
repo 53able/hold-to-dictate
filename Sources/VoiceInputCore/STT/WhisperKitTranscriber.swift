@@ -36,7 +36,8 @@ public final class WhisperKitTranscriber: Transcriber, @unchecked Sendable {
     /// Speech needs at least this many frames (90 ms) above the threshold; one click is not speech.
     static let minimumActiveFrames = 3
 
-    static func rms(_ samples: [Float]) -> Float {
+    /// Generic so callers can pass a frame slice without copying it into a new array.
+    static func rms<C: Collection>(_ samples: C) -> Float where C.Element == Float {
         guard !samples.isEmpty else { return 0 }
         var sum: Float = 0
         for s in samples { sum += s * s }
@@ -86,12 +87,38 @@ public final class WhisperKitTranscriber: Transcriber, @unchecked Sendable {
     /// A single space is inserted only between two ASCII-adjacent characters (English words);
     /// CJK text is joined without spaces.
     static func postProcess(segments: [String]) -> String {
+        join(segments.map(stripSpecialTokens))
+    }
+
+    /// Trims each part, skips empty ones, and joins with a space only between two ASCII-adjacent
+    /// characters. Also used to join incrementally processed dictation segments.
+    static func join(_ parts: [String]) -> String {
         var result = ""
-        for segment in segments {
-            let cleaned = stripSpecialTokens(segment).trimmingCharacters(in: .whitespacesAndNewlines)
+        for part in parts {
+            let cleaned = part.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleaned.isEmpty else { continue }
             if let last = result.last, let first = cleaned.first, last.isASCII, first.isASCII {
                 result += " "
+            }
+            result += cleaned
+        }
+        return result
+    }
+
+    /// Joins text from separately processed dictation segments. A segment boundary is a pause of
+    /// `pauseDuration` or more, so when neither side carries punctuation at a non-ASCII junction a
+    /// "、" is inserted: without it two clauses would run together ("共有しますリリースは").
+    static func joinDictationSegments(_ parts: [String]) -> String {
+        var result = ""
+        for part in parts {
+            let cleaned = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else { continue }
+            if let last = result.last, let first = cleaned.first {
+                if last.isASCII, first.isASCII {
+                    result += " "
+                } else if !last.isPunctuation, !first.isPunctuation, !last.isASCII, !first.isASCII {
+                    result += "、"
+                }
             }
             result += cleaned
         }

@@ -140,6 +140,13 @@ public final class Recorder: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Copy of the samples captured so far in the current recording (empty when idle). The copy is
+    /// made under the lock so the audio thread never has to copy the shared buffer on its next append.
+    public func snapshot() -> [Float] {
+        lock.lock(); defer { lock.unlock() }
+        return buffer.samples.withUnsafeBufferPointer { Array($0) }
+    }
+
     public func stop() -> AudioClip {
         lock.lock()
         let engine = self.engine

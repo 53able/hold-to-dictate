@@ -195,4 +195,5 @@ public struct DictionaryCleaner: Cleaner {
     public func clean(_ text: String) async throws -> String {
         dictionary.apply(try await base.clean(text))
     }
+    public func prepare() { base.prepare() }
 }

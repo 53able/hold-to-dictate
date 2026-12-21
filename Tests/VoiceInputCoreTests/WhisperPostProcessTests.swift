@@ -102,4 +102,12 @@ final class WhisperPostProcessTests: XCTestCase {
         XCTAssertFalse(WhisperKitTranscriber.isSilent(samples))
         XCTAssertTrue(WhisperKitTranscriber.isSilent([]))
     }
+
+    func testJoinDictationSegmentsInsertsCommaOnlyAtUnpunctuatedJapaneseJunction() {
+        XCTAssertEqual(WhisperKitTranscriber.joinDictationSegments(["共有します", "リリースは完了です。"]), "共有します、リリースは完了です。")
+        XCTAssertEqual(WhisperKitTranscriber.joinDictationSegments(["共有します。", "次です。"]), "共有します。次です。")
+        XCTAssertEqual(WhisperKitTranscriber.joinDictationSegments(["hello", "world"]), "hello world")
+        XCTAssertEqual(WhisperKitTranscriber.joinDictationSegments(["共有します", "", "  "]), "共有します")
+        XCTAssertEqual(WhisperKitTranscriber.joinDictationSegments(["API", "を使います"]), "APIを使います")
+    }
 }

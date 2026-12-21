@@ -54,6 +54,17 @@ public struct LocalCleaner: Cleaner {
         return ruleCleaned
     }
 
+    /// Warms the model session right before the transcription. Measured on macOS 27 (M1 Pro): a
+    /// prewarm 0.3-1.5 s before the request gives ~0.5-0.7 s responses, but its effect is gone
+    /// after ~5 s idle (~1.6 s responses), so warming only at key press is too early for any
+    /// dictation longer than a few seconds.
+    public func prepare() {
+        #if canImport(FoundationModels)
+        guard refiner != nil, #available(macOS 26.0, *) else { return }
+        SpareSessionPool.shared(for: style).warm()
+        #endif
+    }
+
     // MARK: - Output validation (pure, unit-testable)
 
     private static let maximumComparedLength = 4_000
