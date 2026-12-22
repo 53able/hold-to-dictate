@@ -13,8 +13,8 @@ module.exports = {
       "@semantic-release/github",
       {
         assets: [
-          { path: "dist/HoldToDictate-*-macos.zip", label: "HoldToDictate (macOS, ad-hoc signed)" },
-          { path: "dist/HoldToDictate-*-macos.zip.sha256", label: "SHA-256" },
+          { path: "dist/HoldToDictate-*-macos.dmg", label: "HoldToDictate (macOS, ad-hoc signed)" },
+          { path: "dist/HoldToDictate-*-macos.dmg.sha256", label: "SHA-256" },
         ],
       },
     ],

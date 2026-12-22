@@ -17,13 +17,13 @@ Option+Space を押している間だけ録音し、認識・整形したテキ�
 
 ## インストール（ビルド済みアプリ）
 
-[Releases](https://github.com/53able/hold-to-dictate/releases) から最新の `HoldToDictate-<version>-macos.zip` をダウンロードします。
+[Releases](https://github.com/53able/hold-to-dictate/releases) から最新の `HoldToDictate-<version>-macos.dmg` をダウンロードします。
 
 ```sh
-shasum -a 256 -c HoldToDictate-<version>-macos.zip.sha256   # 任意: 同じ Release の SHA-256 ファイルと照合
-unzip HoldToDictate-<version>-macos.zip
-xattr -cr HoldToDictate.app                                  # 隔離属性を外す（未署名扱いで止められるため）
-open HoldToDictate.app
+shasum -a 256 -c HoldToDictate-<version>-macos.dmg.sha256   # 任意: 同じ Release の SHA-256 ファイルと照合
+open HoldToDictate-<version>-macos.dmg                       # 開いたウィンドウで HoldToDictate.app を Applications へドラッグ
+xattr -cr /Applications/HoldToDictate.app                    # 隔離属性を外す（未署名扱いで止められるため）
+open /Applications/HoldToDictate.app
 ```
 
 - 配布物は ad-hoc 署名です。Apple Developer ID での署名と公証はしていないため、Gatekeeper に止められます。`xattr -cr` の代わりに、右クリックの「開く」でも起動できます。
@@ -153,7 +153,7 @@ jq -s '[.[].releaseToOutputMs] | sort | {p50: .[length*0.5|floor], p95: .[length
 
 ## リリース
 
-`main` への push で GitHub Actions（`.github/workflows/release.yml`）が `swift test` を実行し、成功すると [semantic-release](https://semantic-release.org) が次のバージョンを決めて Release を作ります。Release にはビルド済みの `HoldToDictate-<version>-macos.zip` と SHA-256 ファイルが添付されます。
+`main` への push で GitHub Actions（`.github/workflows/release.yml`）が `swift test` を実行し、成功すると [semantic-release](https://semantic-release.org) が次のバージョンを決めて Release を作ります。Release にはビルド済みの `HoldToDictate-<version>-macos.dmg` と SHA-256 ファイルが添付されます。
 
 コミットメッセージは Conventional Commits に従います。
 
