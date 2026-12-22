@@ -7,6 +7,14 @@ public protocol Transcriber: Sendable {
     func transcribe(_ clip: AudioClip, language: String?) async throws -> String
 }
 
+/// Optional recording-time input for a whole-clip transcriber. Snapshots are cumulative.
+/// The final clip still goes through transcribe, including dictionary and cleanup.
+@MainActor public protocol LiveAudioInput: AnyObject {
+    func beginRecording()
+    func updateRecording(_ samples: [Float])
+    func cancelRecording()
+}
+
 /// Text cleanup (filler removal, punctuation). Must never throw away the input:
 /// callers fall back to the raw text on error/timeout.
 public protocol Cleaner: Sendable {

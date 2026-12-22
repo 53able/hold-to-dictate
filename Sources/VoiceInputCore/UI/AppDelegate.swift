@@ -5,7 +5,7 @@ import AppKit
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let permissions = PermissionManager()
     private let hotkey = HotkeyMonitor()
-    private let transcriber: WhisperKitTranscriber
+    private let transcriber: Transcriber
     private let dictionary = UserDictionary()
     private let metricsURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Logs/VoiceInput/metrics.jsonl")
@@ -25,7 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let speechModel = SpeechModel.load()
         self.speechModel = speechModel
         self.launchSpeechModel = speechModel
-        self.transcriber = WhisperKitTranscriber(model: speechModel.whisperKitName)
+        self.transcriber = speechModel.makeTranscriber()
         super.init()
     }
 
@@ -36,6 +36,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pipeline = DictationPipeline(
             recorder: Recorder(),
             transcriber: DictionaryTranscriber(base: transcriber, apply: { [dictionary] in dictionary.apply($0) }),
+            liveInput: transcriber as? LiveAudioInput,
             cleaner: DictionaryCleaner(base: cleanupMode.makeCleaner(), apply: { [dictionary] in dictionary.apply($0) }),
             inserter: PasteInserter(),
             metrics: Metrics(fileURL: metricsURL),
