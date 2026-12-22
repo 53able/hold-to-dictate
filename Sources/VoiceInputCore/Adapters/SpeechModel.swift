@@ -37,6 +37,11 @@ public enum SpeechModel: String, CaseIterable, Sendable {
         return WhisperKitTranscriber()
     }
 
+    /// Shown while this model loads. Only the high-accuracy model has a slow first load.
+    var loadingHint: String? {
+        self == .accurate ? "初回は数分かかります" : nil
+    }
+
     public var menuTitle: String {
         switch self {
         case .apple: return "Apple SpeechAnalyzer（日本語・高速・試験提供）"

@@ -20,18 +20,26 @@ final class AppleSpeechTranscriber: Transcriber, LiveAudioInput {
 
     private var recording: Recording?
 
-    private static func module() async throws -> SpeechTranscriber {
+    private static func locale() async throws -> Locale {
         guard SpeechTranscriber.isAvailable,
               let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: "ja-JP"))
         else { throw Failure.unavailable }
-        return SpeechTranscriber(locale: locale, preset: .transcription)
+        return locale
+    }
+
+    private static func module() async throws -> SpeechTranscriber {
+        SpeechTranscriber(locale: try await locale(), preset: .transcription)
     }
 
     func prepare() async throws {
-        let module = try await Self.module()
+        let locale = try await Self.locale()
+        let module = SpeechTranscriber(locale: locale, preset: .transcription)
         if let request = try await AssetInventory.assetInstallationRequest(supporting: [module]) {
             try await request.downloadAndInstall()
         }
+        // `AssetInventory.status` reports `.supported`, not `.installed`, until the app reserves
+        // the locale, even when its assets are on disk. Reserve first, then check.
+        _ = try await AssetInventory.reserve(locale: locale)
         guard await AssetInventory.status(forModules: [module]) == .installed else { throw Failure.unavailable }
         _ = try await Self.format(for: module)
     }

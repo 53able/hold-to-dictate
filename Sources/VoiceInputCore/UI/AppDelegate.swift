@@ -117,7 +117,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func refreshStatus() {
         menuBar.renderStatus(
-            StatusPresenter.present(state: pipeline.state, status: status),
+            // `launchSpeechModel` is the model being loaded; `speechModel` only applies after a restart.
+            StatusPresenter.present(state: pipeline.state, status: status, loadingHint: launchSpeechModel.loadingHint),
             cleanupMode: cleanupMode,
             speechModel: speechModel,
             incrementalEnabled: pipeline.incrementalEnabled
