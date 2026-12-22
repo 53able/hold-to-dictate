@@ -124,8 +124,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
         stateItem.title = view.text
         if let button = statusItem.button {
-            button.image = NSImage(systemSymbolName: view.symbol, accessibilityDescription: "HoldToDictate")
-            button.image?.isTemplate = true
+            button.image = statusImage(for: view.icon, accessibilityDescription: "HoldToDictate " + view.text)
             switch view.tint {
             case .recording: button.contentTintColor = .systemRed
             case .none: button.contentTintColor = nil
