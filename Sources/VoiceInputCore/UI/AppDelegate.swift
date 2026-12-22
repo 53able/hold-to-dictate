@@ -94,6 +94,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             cleanupModeSelected: { [weak self] in self?.cleanupModeSelected($0) },
             speechModelSelected: { [weak self] in self?.speechModelSelected($0) },
             toggleIncremental: { [weak self] in self?.toggleIncremental() },
+            toggleDock: { [weak self] in self?.toggleDock() },
             correctLastInput: { [weak self] in self?.correctLastInput() },
             revealDictionary: { [weak self] in self?.revealDictionary() },
             revealMetrics: { [weak self] in self?.revealMetrics() },
@@ -121,7 +122,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             StatusPresenter.present(state: pipeline.state, status: status, loadingHint: launchSpeechModel.loadingHint),
             cleanupMode: cleanupMode,
             speechModel: speechModel,
-            incrementalEnabled: pipeline.incrementalEnabled
+            incrementalEnabled: pipeline.incrementalEnabled,
+            dockVisible: settings.dockVisible
         )
     }
 
@@ -240,6 +242,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             showNotice("音声認識モデルを変更しました。アプリを再起動すると反映されます")
         }
         refreshStatus()
+    }
+
+    private func toggleDock() {
+        let newValue = !settings.dockVisible
+        if applyDockPolicy(visible: newValue) {
+            settings.dockVisible = newValue
+            refreshStatus()
+        } else {
+            showNotice("Dock の表示を切り替えられませんでした")
+        }
     }
 
     /// Takes effect from the next recording; one already in progress keeps its mode.
