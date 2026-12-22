@@ -28,6 +28,8 @@ open /Applications/HoldToDictate.app
 
 - 配布物は ad-hoc 署名です。Apple Developer ID での署名と公証はしていないため、Gatekeeper に止められます。`xattr -cr` の代わりに、右クリックの「開く」でも起動できます。
 - 署名がバージョンごとに変わるため、更新のたびにマイク・アクセシビリティ・入力監視を再度許可する必要があります。
+- Release に添付するのは DMG のみです。以前の `HoldToDictate-<version>-macos.zip` は添付しません。
+- DMG を開いただけでは隔離属性は外れません。Applications へコピーしたアプリに `xattr -cr` を実行するか、右クリックの「開く」で起動してください。
 - 動作確認は開発者の環境のみです（「既知の制限」を参照）。
 
 ## ビルド
