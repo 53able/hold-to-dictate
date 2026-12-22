@@ -1,3 +1,4 @@
+import DictationCore
 import XCTest
 @testable import VoiceInputCore
 
@@ -25,5 +26,16 @@ final class SpeechModelTests: XCTestCase {
         let defaults = makeDefaults()
         defaults.set("bogus", forKey: SpeechModel.defaultsKey)
         XCTAssertEqual(SpeechModel.load(from: defaults), .standard)
+    }
+}
+
+extension SpeechModelTests {
+    @MainActor func testAppleModelSelectionAndCompatibility() async {
+        let defaults = makeDefaults()
+        SpeechModel.apple.save(to: defaults)
+        XCTAssertNil(SpeechModel.apple.whisperKitName)
+        let selected = SpeechModel.load(from: defaults)
+        XCTAssertEqual(selected, SpeechModel.availableModels.contains(.apple) ? .apple : .standard)
+        XCTAssertEqual(selected.makeTranscriber() is LiveAudioInput, selected == .apple)
     }
 }

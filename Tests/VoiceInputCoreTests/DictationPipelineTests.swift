@@ -784,3 +784,49 @@ final class DictationPipelineTests: XCTestCase {
         XCTAssertEqual(metrics.records.last?.segmentCount, 1)
     }
 }
+
+@MainActor
+private final class FakeLiveInput: LiveAudioInput {
+    var events: [String] = []
+    func beginRecording() { events.append("begin") }
+    func updateRecording(_ samples: [Float]) { events.append("samples=\(samples.count)") }
+    func cancelRecording() { events.append("cancel") }
+}
+
+extension DictationPipelineTests {
+    func testLiveInputCancelsShortPressAndFinalizesNextClipOnce() async {
+        let live = FakeLiveInput()
+        let pipeline = DictationPipeline(
+            recorder: recorder, transcriber: transcriber, liveInput: live,
+            cleaner: FakeCleaner(.returns("整形済み")), inserter: inserter, metrics: metrics,
+            segmentPollInterval: 60, notify: { XCTFail($0) })
+        recorder.clip = FakeRecorder.makeClip(seconds: 0.1)
+        pipeline.handle(.pressed)
+        pipeline.handle(.released)
+        XCTAssertEqual(live.events, ["begin", "cancel"])
+        XCTAssertEqual(transcriber.callCount, 0)
+
+        recorder.clip = FakeRecorder.makeClip(seconds: 2)
+        recorder.snapshotSamples = Array(recorder.clip.samples.prefix(1600))
+        pipeline.handle(.pressed)
+        pipeline.scanForSegments()
+        pipeline.handle(.released)
+        await pipeline.waitUntilIdle()
+        XCTAssertEqual(live.events, ["begin", "cancel", "begin", "samples=1600"])
+        XCTAssertEqual(transcriber.transcribedDurations, [2])
+        XCTAssertEqual(inserter.inserted, ["整形済み"])
+    }
+
+    func testLiveInputDisabledUsesWholeClipOnly() async {
+        let live = FakeLiveInput()
+        let pipeline = DictationPipeline(
+            recorder: recorder, transcriber: transcriber, liveInput: live,
+            cleaner: FakeCleaner(.returns("整形済み")), inserter: inserter, metrics: metrics,
+            incrementalEnabled: false, notify: { XCTFail($0) })
+        pipeline.handle(.pressed)
+        pipeline.handle(.released)
+        await pipeline.waitUntilIdle()
+        XCTAssertTrue(live.events.isEmpty)
+        XCTAssertEqual(transcriber.transcribedDurations, [1])
+    }
+}

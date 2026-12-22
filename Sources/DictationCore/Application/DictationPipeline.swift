@@ -36,6 +36,7 @@ public final class DictationPipeline {
     /// user can correct it and teach the dictionary; never written to disk or the metrics log.
     public private(set) var lastInsertedText: String?
 
+    private let liveInput: LiveAudioInput?
     private let recorder: AudioRecording
     private let transcriber: Transcriber
     private let inserter: TextInserter
@@ -66,6 +67,7 @@ public final class DictationPipeline {
     public init(
         recorder: AudioRecording,
         transcriber: Transcriber,
+        liveInput: LiveAudioInput? = nil,
         cleaner: Cleaner,
         inserter: TextInserter,
         metrics: MetricsSink,
@@ -83,6 +85,7 @@ public final class DictationPipeline {
         startBlocker: @escaping () -> String? = { nil },
         notify: @escaping (String) -> Void
     ) {
+        self.liveInput = liveInput
         self.recorder = recorder
         self.transcriber = transcriber
         self.inserter = inserter
@@ -133,14 +136,17 @@ public final class DictationPipeline {
             return
         }
         guard incrementalEnabled else { return }
-        let session = IncrementalSegmenter(config: currentConfig(), planner: SegmentPlanner(pauseDuration: pauseDuration),
-                                           transcriptionTimeout: transcriptionLimit)
-        self.session = session
         let interval = UInt64(max(0.001, segmentPollInterval) * 1_000_000_000)
-        monitor = Task { [weak self, weak session] in
+        if let liveInput {
+            liveInput.beginRecording()
+        } else {
+            session = IncrementalSegmenter(config: currentConfig(), planner: SegmentPlanner(pauseDuration: pauseDuration),
+                                           transcriptionTimeout: transcriptionLimit)
+        }
+        monitor = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: interval)
-                guard !Task.isCancelled, let self, let session, self.session === session else { return }
+                guard !Task.isCancelled, let self, self.state == .recording else { return }
                 self.scanForSegments()
             }
         }
@@ -156,6 +162,7 @@ public final class DictationPipeline {
         let clip = recorder.stop()
         guard clip.duration >= minimumDuration else {
             session?.cancel()
+            liveInput?.cancelRecording()
             state = .idle
             return
         }
@@ -177,8 +184,11 @@ public final class DictationPipeline {
     /// Takes a snapshot of the recording and queues every newly closed segment. Called by the
     /// monitor; internal so tests can drive it without timing.
     func scanForSegments() {
-        guard let session else { return }
-        session.scan(recorder.snapshot(), speculativeDelay: speculativeDelay)
+        if let liveInput {
+            if state == .recording { liveInput.updateRecording(recorder.snapshot()) }
+            return
+        }
+        session?.scan(recorder.snapshot(), speculativeDelay: speculativeDelay)
     }
 
     /// Suspends until every segment queued so far in the current recording has finished.

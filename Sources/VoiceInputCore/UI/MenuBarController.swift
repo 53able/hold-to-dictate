@@ -68,7 +68,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
         let modelParent = NSMenuItem(title: "音声認識モデル（次回起動時に反映）", action: nil, keyEquivalent: "")
         let modelMenu = NSMenu()
-        for model in SpeechModel.allCases {
+        for model in SpeechModel.availableModels {
             let item = NSMenuItem(title: model.menuTitle, action: #selector(speechModelSelected(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = model.rawValue

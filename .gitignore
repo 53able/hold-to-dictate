@@ -3,6 +3,8 @@
 .build*/
 .build/
 .omc/
+.omx
+.omx-*
 .swiftpm/
 build/
 dist/
