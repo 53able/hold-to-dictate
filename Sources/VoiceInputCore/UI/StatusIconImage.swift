@@ -17,7 +17,8 @@ private enum IconSpec {
     static let dotRadius: CGFloat = 1.5
 }
 
-/// Draws the icon in black into `rect` (canvas coordinates are 22x18, scaled to fit). No caching.
+/// Draws the icon into `rect` (canvas coordinates are 22x18, scaled to fit). No caching.
+/// Idle and processing are black (shown as a template image); recording is drawn in red.
 @MainActor
 func drawStatusIcon(_ icon: StatusIcon, in rect: NSRect) {
     let spec = IconSpec.self
@@ -26,7 +27,7 @@ func drawStatusIcon(_ icon: StatusIcon, in rect: NSRect) {
     transform.scaleX(by: rect.width / spec.size.width, yBy: rect.height / spec.size.height)
     NSGraphicsContext.saveGraphicsState()
     transform.concat()
-    NSColor.black.setFill()
+    (icon == .recording ? NSColor.systemRed : NSColor.black).setFill()
 
     func pill(_ r: NSRect) {
         NSBezierPath(roundedRect: r, xRadius: min(r.width, r.height) / 2, yRadius: min(r.width, r.height) / 2).fill()
@@ -71,12 +72,14 @@ func statusImage(for icon: StatusIcon, accessibilityDescription: String) -> NSIm
             drawStatusIcon(icon, in: rect)
             return true
         }
-        image.isTemplate = true
+        // `contentTintColor` does not colour a template image in the menu bar (it renders black),
+        // so the recording icon is a plain red image instead of a template.
+        image.isTemplate = icon != .recording
         baseImages[icon] = image
         base = image
     }
     let copy = base.copy() as! NSImage
-    copy.isTemplate = true
+    copy.isTemplate = icon != .recording
     copy.accessibilityDescription = accessibilityDescription
     return copy
 }

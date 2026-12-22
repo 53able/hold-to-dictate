@@ -133,10 +133,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         stateItem.title = view.text
         if let button = statusItem.button {
             button.image = statusImage(for: view.icon, accessibilityDescription: "HoldToDictate " + view.text)
-            switch view.tint {
-            case .recording: button.contentTintColor = .systemRed
-            case .none: button.contentTintColor = nil
-            }
+            // The recording icon is already red (see `statusImage`); contentTintColor has no effect on it.
+            button.contentTintColor = nil
         }
     }
 

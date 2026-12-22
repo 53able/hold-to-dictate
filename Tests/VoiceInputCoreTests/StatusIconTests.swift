@@ -89,14 +89,28 @@ final class StatusIconTests: XCTestCase {
         }
     }
 
-    func testStatusImageIsTemplateForAllStates() {
+    func testStatusImageIsTemplateExceptRecording() {
         for icon in allIcons {
-            XCTAssertTrue(statusImage(for: icon, accessibilityDescription: "x").isTemplate, "\(icon)")
+            XCTAssertEqual(statusImage(for: icon, accessibilityDescription: "x").isTemplate, icon != .recording, "\(icon)")
         }
     }
 
+    func testRecordingImageHasOnlyRedVisiblePixels() {
+        let rep = renderImage(.recording)
+        var visible = 0
+        for y in 0..<rep.pixelsHigh {
+            for x in 0..<rep.pixelsWide {
+                guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB), c.alphaComponent > 0 else { continue }
+                visible += 1
+                XCTAssertGreaterThan(c.redComponent, c.greenComponent + 0.3, "(\(x),\(y))")
+                XCTAssertGreaterThan(c.redComponent, c.blueComponent + 0.3, "(\(x),\(y))")
+            }
+        }
+        XCTAssertGreaterThan(visible, 0)
+    }
+
     func testStatusImageHasNoNonBlackVisiblePixels() {
-        for icon in allIcons {
+        for icon in allIcons where icon != .recording {
             let rep = renderImage(icon)
             var visible = 0
             for y in 0..<rep.pixelsHigh {
