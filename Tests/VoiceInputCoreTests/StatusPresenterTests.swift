@@ -45,6 +45,16 @@ final class StatusPresenterTests: XCTestCase {
         }
     }
 
+    func testLoadingHintIsShownOnlyWhileLoading() {
+        let hint = "初回は数分かかります"
+        XCTAssertEqual(StatusPresenter.present(state: .idle, status: makeStatus(.loading, hotkeyRunning: true), loadingHint: hint).text,
+                       "状態: モデル読み込み中 (初回は数分かかります)")
+        XCTAssertEqual(StatusPresenter.present(state: .idle, status: makeStatus(.ready, hotkeyRunning: true), loadingHint: hint).text,
+                       "状態: 待機中 (Option+Space で録音)")
+        XCTAssertEqual(SpeechModel.accurate.loadingHint, hint)
+        XCTAssertNil(SpeechModel.standard.loadingHint)
+    }
+
     func testModelErrorTakesPrecedenceOverReadiness() {
         // A retry after success that fails again still shows the error, as before.
         var status = makeStatus(.ready, hotkeyRunning: true)

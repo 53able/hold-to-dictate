@@ -9,7 +9,8 @@ struct StatusViewModel: Equatable {
 }
 
 enum StatusPresenter {
-    static func present(state: DictationState, status: AppStatus) -> StatusViewModel {
+    /// `loadingHint` is appended while the model loads, e.g. a warning that the first load is slow.
+    static func present(state: DictationState, status: AppStatus, loadingHint: String? = nil) -> StatusViewModel {
         switch state {
         case .recording:
             return StatusViewModel(symbol: "mic.fill", tint: .recording, text: "状態: 録音中")
@@ -20,7 +21,7 @@ enum StatusPresenter {
             if let modelError = status.modelError {
                 text = "状態: モデル読み込み失敗 (\(modelError))"
             } else if !status.modelReady {
-                text = "状態: モデル読み込み中"
+                text = "状態: モデル読み込み中" + (loadingHint.map { " (\($0))" } ?? "")
             } else if !status.hotkeyRunning {
                 text = "状態: ホットキー待機中 (権限を許可してください)"
             } else {
