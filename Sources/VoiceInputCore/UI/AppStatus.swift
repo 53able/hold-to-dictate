@@ -18,6 +18,14 @@ struct AppStatus: Equatable {
         return true
     }
 
+    /// The speech model was replaced: the new one is not loaded yet, and any load still running
+    /// belongs to the old one.
+    mutating func modelSwitched() {
+        modelReady = false
+        modelError = nil
+        modelLoading = false
+    }
+
     mutating func modelLoadSucceeded() {
         modelReady = true
         modelLoading = false

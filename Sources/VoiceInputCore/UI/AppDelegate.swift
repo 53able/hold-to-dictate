@@ -5,7 +5,7 @@ import AppKit
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let permissions = PermissionManager()
     private let hotkey = HotkeyMonitor()
-    private let transcriber: Transcriber
+    private var transcriber: Transcriber
     private let dictionary = UserDictionary()
     private let metricsURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Logs/VoiceInput/metrics.jsonl")
@@ -14,9 +14,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var menuBar: MenuBarController!
     private let settings: AppSettings
     private var cleanupMode: CleanupMode
-    /// The model chosen in the menu; `transcriber` was created with the one stored at launch.
+    /// The model chosen in the menu; `transcriber` is the one loaded (or loading) for it.
     private var speechModel: SpeechModel
-    private let launchSpeechModel: SpeechModel
 
     override init() {
         let settings = AppSettings()
@@ -24,7 +23,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.cleanupMode = settings.cleanupMode
         let speechModel = SpeechModel.load()
         self.speechModel = speechModel
-        self.launchSpeechModel = speechModel
         self.transcriber = speechModel.makeTranscriber()
         super.init()
     }
@@ -65,12 +63,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func loadModel() {
         guard status.modelLoadStarted() else { return }
+        let loadingModel = speechModel
+        let loadingTranscriber = transcriber
         Task { [weak self] in
             guard let self else { return }
             do {
-                try await self.transcriber.prepare()
+                try await loadingTranscriber.prepare()
+                // The user may have switched models meanwhile; this result is then stale.
+                guard self.speechModel == loadingModel else { return }
                 self.status.modelLoadSucceeded()
             } catch {
+                guard self.speechModel == loadingModel else { return }
                 let message = (error as? LocalizedError)?.errorDescription ?? "\(error)"
                 self.status.modelLoadFailed(message)
                 self.showNotice("モデルの読み込みに失敗しました: \(message)")
@@ -117,8 +120,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func refreshStatus() {
         menuBar.renderStatus(
-            // `launchSpeechModel` is the model being loaded; `speechModel` only applies after a restart.
-            StatusPresenter.present(state: pipeline.state, status: status, loadingHint: launchSpeechModel.loadingHint),
+            StatusPresenter.present(state: pipeline.state, status: status, loadingHint: speechModel.loadingHint),
             cleanupMode: cleanupMode,
             speechModel: speechModel,
             incrementalEnabled: pipeline.incrementalEnabled
@@ -232,13 +234,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshStatus()
     }
 
-    /// The model is loaded once at launch, so the choice is stored and applies after a restart.
+    /// Switches the recognizer right away. The new model loads in the background and recording is
+    /// blocked until it is ready; a dictation already in progress finishes with the old one.
     private func speechModelSelected(_ model: SpeechModel) {
+        guard model != speechModel else { return }
         speechModel = model
         model.save()
-        if model != launchSpeechModel {
-            showNotice("音声認識モデルを変更しました。アプリを再起動すると反映されます")
-        }
+        transcriber = model.makeTranscriber()
+        var dictationSettings = pipeline.settings
+        dictationSettings.transcriber = DictionaryTranscriber(base: transcriber, apply: { [dictionary] in dictionary.apply($0) })
+        dictationSettings.liveInput = transcriber as? LiveAudioInput
+        pipeline.apply(dictationSettings)
+        status.modelSwitched()
+        loadModel()
         refreshStatus()
     }
 

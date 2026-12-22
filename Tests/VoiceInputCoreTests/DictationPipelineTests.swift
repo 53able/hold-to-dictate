@@ -704,7 +704,7 @@ final class DictationPipelineTests: XCTestCase {
         let pipeline = makePipeline(cleanupEnabled: true, timeout: 3.0, incremental: true)
         let other = FakeCleaner(.returns("unused"))
         pipeline.apply(DictationSettings(isCleanupEnabled: false, cleaner: other, cleanerTimeout: 1.5,
-                                         incrementalEnabled: false))
+                                         incrementalEnabled: false, transcriber: transcriber))
 
         XCTAssertFalse(pipeline.isCleanupEnabled)
         XCTAssertTrue((pipeline.cleaner as? FakeCleaner) === other)

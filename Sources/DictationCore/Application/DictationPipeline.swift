@@ -36,9 +36,9 @@ public final class DictationPipeline {
     /// user can correct it and teach the dictionary; never written to disk or the metrics log.
     public private(set) var lastInsertedText: String?
 
-    private let liveInput: LiveAudioInput?
+    /// The live input of the recording in progress; fixed at its start even if the settings change.
+    private var recordingLiveInput: LiveAudioInput?
     private let recorder: AudioRecording
-    private let transcriber: Transcriber
     private let inserter: TextInserter
     private let metrics: MetricsSink
     private let language: String?
@@ -85,13 +85,12 @@ public final class DictationPipeline {
         startBlocker: @escaping () -> String? = { nil },
         notify: @escaping (String) -> Void
     ) {
-        self.liveInput = liveInput
         self.recorder = recorder
-        self.transcriber = transcriber
         self.inserter = inserter
         self.metrics = metrics
         self.settings = DictationSettings(isCleanupEnabled: isCleanupEnabled, cleaner: cleaner,
-                                          cleanerTimeout: cleanerTimeout, incrementalEnabled: incrementalEnabled)
+                                          cleanerTimeout: cleanerTimeout, incrementalEnabled: incrementalEnabled,
+                                          transcriber: transcriber, liveInput: liveInput)
         self.pauseDuration = pauseDuration
         self.speculativeDelay = speculativeDelay
         self.language = language
@@ -137,7 +136,8 @@ public final class DictationPipeline {
         }
         guard incrementalEnabled else { return }
         let interval = UInt64(max(0.001, segmentPollInterval) * 1_000_000_000)
-        if let liveInput {
+        if let liveInput = settings.liveInput {
+            recordingLiveInput = liveInput
             liveInput.beginRecording()
         } else {
             session = IncrementalSegmenter(config: currentConfig(), planner: SegmentPlanner(pauseDuration: pauseDuration),
@@ -162,11 +162,13 @@ public final class DictationPipeline {
         let clip = recorder.stop()
         guard clip.duration >= minimumDuration else {
             session?.cancel()
-            liveInput?.cancelRecording()
+            recordingLiveInput?.cancelRecording()
+            recordingLiveInput = nil
             state = .idle
             return
         }
         state = .processing
+        recordingLiveInput = nil
         let config = session?.config ?? currentConfig()
         currentTask = Task { [weak self] in
             await self?.process(clip: clip, releasedAt: releasedAt, session: session, config: config)
@@ -184,7 +186,7 @@ public final class DictationPipeline {
     /// Takes a snapshot of the recording and queues every newly closed segment. Called by the
     /// monitor; internal so tests can drive it without timing.
     func scanForSegments() {
-        if let liveInput {
+        if let liveInput = recordingLiveInput {
             if state == .recording { liveInput.updateRecording(recorder.snapshot()) }
             return
         }
@@ -279,7 +281,7 @@ public final class DictationPipeline {
     }
 
     private func currentConfig() -> SegmentConfig {
-        SegmentConfig(transcriber: transcriber, cleaner: isCleanupEnabled ? cleaner : nil,
+        SegmentConfig(transcriber: settings.transcriber, cleaner: isCleanupEnabled ? cleaner : nil,
                       language: language, cleanerTimeout: cleanerTimeout)
     }
 
