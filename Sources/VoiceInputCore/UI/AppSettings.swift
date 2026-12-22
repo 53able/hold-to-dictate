@@ -2,11 +2,13 @@ import Foundation
 import DictationCore
 
 /// User settings persisted in `UserDefaults`. The keys are a compatibility contract with
-/// existing installs: `cleanupMode`, `incrementalEnabled`, and the former boolean `cleanupEnabled`.
+/// existing installs: `cleanupMode`, `incrementalEnabled`, `dockVisible`, and the former boolean `cleanupEnabled`.
 struct AppSettings {
     private static let cleanupModeKey = "cleanupMode"
     private static let legacyCleanupEnabledKey = "cleanupEnabled"
     private static let incrementalEnabledKey = "incrementalEnabled"
+
+    private static let dockVisibleKey = "dockVisible"
 
     let defaults: UserDefaults
 
@@ -30,5 +32,12 @@ struct AppSettings {
     var incrementalEnabled: Bool {
         get { defaults.object(forKey: Self.incrementalEnabledKey) as? Bool ?? true }
         nonmutating set { defaults.set(newValue, forKey: Self.incrementalEnabledKey) }
+    }
+
+    /// Show the app in the Dock. Default on. A non-Bool stored value (e.g. a string written by
+    /// `defaults write` without `-bool`) falls back to the default.
+    var dockVisible: Bool {
+        get { defaults.object(forKey: Self.dockVisibleKey) as? Bool ?? true }
+        nonmutating set { defaults.set(newValue, forKey: Self.dockVisibleKey) }
     }
 }

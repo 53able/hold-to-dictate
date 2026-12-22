@@ -10,6 +10,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         var cleanupModeSelected: (CleanupMode) -> Void
         var speechModelSelected: (SpeechModel) -> Void
         var toggleIncremental: () -> Void
+        var toggleDock: () -> Void
         var correctLastInput: () -> Void
         var revealDictionary: () -> Void
         var revealMetrics: () -> Void
@@ -25,6 +26,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private var cleanupItems: [CleanupMode: NSMenuItem] = [:]
     private var speechModelItems: [SpeechModel: NSMenuItem] = [:]
     private let incrementalItem = NSMenuItem()
+    private let dockItem = NSMenuItem()
     private var permissionItems: [PermissionKind: NSMenuItem] = [:]
     private var bannerClearTask: Task<Void, Never>?
 
@@ -83,6 +85,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         incrementalItem.target = self
         menu.addItem(incrementalItem)
 
+        dockItem.title = "Dock に表示"
+        dockItem.action = #selector(toggleDock)
+        dockItem.target = self
+        menu.addItem(dockItem)
+
         let correctItem = NSMenuItem(title: "直前の入力を訂正…", action: #selector(correctLastInput), keyEquivalent: "")
         correctItem.target = self
         menu.addItem(correctItem)
@@ -117,10 +124,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         }
     }
 
-    func renderStatus(_ view: StatusViewModel, cleanupMode: CleanupMode, speechModel: SpeechModel, incrementalEnabled: Bool) {
+    func renderStatus(_ view: StatusViewModel, cleanupMode: CleanupMode, speechModel: SpeechModel, incrementalEnabled: Bool, dockVisible: Bool) {
         for (mode, item) in cleanupItems { item.state = mode == cleanupMode ? .on : .off }
         for (model, item) in speechModelItems { item.state = model == speechModel ? .on : .off }
         incrementalItem.state = incrementalEnabled ? .on : .off
+        dockItem.state = dockVisible ? .on : .off
 
         stateItem.title = view.text
         if let button = statusItem.button {
@@ -171,6 +179,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     @objc private func toggleIncremental() { actions.toggleIncremental() }
+    @objc private func toggleDock() { actions.toggleDock() }
     @objc private func correctLastInput() { actions.correctLastInput() }
     @objc private func revealDictionary() { actions.revealDictionary() }
     @objc private func revealMetrics() { actions.revealMetrics() }

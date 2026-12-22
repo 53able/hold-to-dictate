@@ -36,10 +36,13 @@ public final class PasteInserter: TextInserter, @unchecked Sendable {
 
     private let pasteboard: NSPasteboard
     private let secureInputCheck: @Sendable () -> Bool
+    private let ownAppFrontmostCheck: @Sendable () -> Bool
     private let keystroke: @Sendable () -> Bool
     private let pasteDelay: TimeInterval
 
     /// - Parameters:
+    ///   - ownAppFrontmostCheck: true when this app is the frontmost app (e.g. after a Dock click),
+    ///     where Cmd+V would go nowhere. The default is evaluated on the main thread.
     ///   - keystroke: posts Cmd+V; returns false if the event could not be created.
     ///   - pasteDelay: time to let the target app read the clipboard before restoring. Reading the
     ///     pasteboard does not bump `changeCount`, so the only protection against restoring too
@@ -48,11 +51,13 @@ public final class PasteInserter: TextInserter, @unchecked Sendable {
     public init(
         pasteboard: NSPasteboard = .general,
         secureInputCheck: @escaping @Sendable () -> Bool = { SecureInputGuard.isActive },
+        ownAppFrontmostCheck: @escaping @Sendable () -> Bool = PasteInserter.isOwnAppFrontmost,
         keystroke: @escaping @Sendable () -> Bool = PasteInserter.postCommandV,
         pasteDelay: TimeInterval = 0.5
     ) {
         self.pasteboard = pasteboard
         self.secureInputCheck = secureInputCheck
+        self.ownAppFrontmostCheck = ownAppFrontmostCheck
         self.keystroke = keystroke
         self.pasteDelay = pasteDelay
     }
@@ -76,6 +81,15 @@ public final class PasteInserter: TextInserter, @unchecked Sendable {
         if Task.isCancelled { return .leftOnClipboard(reason: "cancelled") }
         let snapshot = PasteboardSnapshot.capture(from: pasteboard)
         if Task.isCancelled { return .leftOnClipboard(reason: "cancelled") }
+        let ownAppFrontmost = ownAppFrontmostCheck()
+        if Task.isCancelled { return .leftOnClipboard(reason: "cancelled") }
+        if ownAppFrontmost {
+            // Same semantics as the secure-input path: Cmd+V would be delivered to this app, so
+            // keep the text on the clipboard (not transient, previous clipboard not restored).
+            pasteboard.clearContents()
+            pasteboard.setString(text, forType: .string)
+            return .leftOnClipboard(reason: "own-app-frontmost")
+        }
         pasteboard.clearContents()
         pasteboard.declareTypes([.string, Self.transientType], owner: nil)
         pasteboard.setString(text, forType: .string)
@@ -99,6 +113,15 @@ public final class PasteInserter: TextInserter, @unchecked Sendable {
             snapshot.restore(to: pasteboard)
         }
         return .pasted
+    }
+
+    /// True when this process is the frontmost app. NSWorkspace is read on the main thread.
+    @Sendable public static func isOwnAppFrontmost() -> Bool {
+        let check = {
+            NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier
+        }
+        if Thread.isMainThread { return check() }
+        return DispatchQueue.main.sync(execute: check)
     }
 
     /// ANSI 'V' virtual key, used when the active layout has no Latin 'v' (e.g. Cyrillic).
