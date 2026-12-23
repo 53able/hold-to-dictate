@@ -13,6 +13,14 @@ final class UpdateAcceptanceTests: XCTestCase {
         XCTAssertNil(try verify(signedUpdate(version: "1.10.0", minimumOS: "15.0.0")))
     }
 
+    func testRejectsASignedPrerelease() throws {
+        let envelope = try signedUpdate(version: "1.10.0-beta.1")
+
+        XCTAssertThrowsError(try verify(envelope)) { error in
+            XCTAssertEqual(error as? UpdateManifest.VerificationError, .invalidManifest)
+        }
+    }
+
     func testRejectsAWellFormedPayloadChangedAfterSigning() throws {
         let original = try payload(version: "1.10.0")
         let changed = try payload(version: "1.11.0")
