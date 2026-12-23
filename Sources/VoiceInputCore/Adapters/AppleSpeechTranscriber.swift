@@ -11,7 +11,7 @@ final class AppleSpeechTranscriber: Transcriber, LiveAudioInput {
         case unavailable, format, input
         var errorDescription: String? {
             switch self {
-            case .unavailable: return "日本語の音声認識を利用できません。別のモデルを選んで再起動してください。"
+            case .unavailable: return "日本語の音声認識を利用できません。別のモデルを選んでください。"
             case .format: return "日本語の音声認識が録音形式に対応していません。"
             case .input: return "音声データを変換できませんでした。"
             }

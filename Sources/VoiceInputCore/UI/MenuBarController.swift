@@ -10,6 +10,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         var cleanupModeSelected: (CleanupMode) -> Void
         var speechModelSelected: (SpeechModel) -> Void
         var toggleIncremental: () -> Void
+        var toggleDock: () -> Void
         var correctLastInput: () -> Void
         var revealDictionary: () -> Void
         var revealMetrics: () -> Void
@@ -25,6 +26,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private var cleanupItems: [CleanupMode: NSMenuItem] = [:]
     private var speechModelItems: [SpeechModel: NSMenuItem] = [:]
     private let incrementalItem = NSMenuItem()
+    private let dockItem = NSMenuItem()
     private var permissionItems: [PermissionKind: NSMenuItem] = [:]
     private var bannerClearTask: Task<Void, Never>?
 
@@ -66,7 +68,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         cleanupParent.submenu = cleanupMenu
         menu.addItem(cleanupParent)
 
-        let modelParent = NSMenuItem(title: "音声認識モデル（次回起動時に反映）", action: nil, keyEquivalent: "")
+        let modelParent = NSMenuItem(title: "音声認識モデル", action: nil, keyEquivalent: "")
         let modelMenu = NSMenu()
         for model in SpeechModel.availableModels {
             let item = NSMenuItem(title: model.menuTitle, action: #selector(speechModelSelected(_:)), keyEquivalent: "")
@@ -82,6 +84,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         incrementalItem.action = #selector(toggleIncremental)
         incrementalItem.target = self
         menu.addItem(incrementalItem)
+
+        dockItem.title = "Dock に表示"
+        dockItem.action = #selector(toggleDock)
+        dockItem.target = self
+        menu.addItem(dockItem)
 
         let correctItem = NSMenuItem(title: "直前の入力を訂正…", action: #selector(correctLastInput), keyEquivalent: "")
         correctItem.target = self
@@ -117,19 +124,15 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         }
     }
 
-    func renderStatus(_ view: StatusViewModel, cleanupMode: CleanupMode, speechModel: SpeechModel, incrementalEnabled: Bool) {
+    func renderStatus(_ view: StatusViewModel, cleanupMode: CleanupMode, speechModel: SpeechModel, incrementalEnabled: Bool, dockVisible: Bool) {
         for (mode, item) in cleanupItems { item.state = mode == cleanupMode ? .on : .off }
         for (model, item) in speechModelItems { item.state = model == speechModel ? .on : .off }
         incrementalItem.state = incrementalEnabled ? .on : .off
+        dockItem.state = dockVisible ? .on : .off
 
         stateItem.title = view.text
         if let button = statusItem.button {
-            button.image = NSImage(systemSymbolName: view.symbol, accessibilityDescription: "HoldToDictate")
-            button.image?.isTemplate = true
-            switch view.tint {
-            case .recording: button.contentTintColor = .systemRed
-            case .none: button.contentTintColor = nil
-            }
+            button.image = statusImage(for: view.icon, accessibilityDescription: "HoldToDictate " + view.text)
         }
     }
 
@@ -171,6 +174,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     @objc private func toggleIncremental() { actions.toggleIncremental() }
+    @objc private func toggleDock() { actions.toggleDock() }
     @objc private func correctLastInput() { actions.correctLastInput() }
     @objc private func revealDictionary() { actions.revealDictionary() }
     @objc private func revealMetrics() { actions.revealMetrics() }

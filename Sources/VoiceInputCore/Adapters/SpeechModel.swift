@@ -4,8 +4,8 @@ import Foundation
 import Speech
 #endif
 
-/// Which model recognizes speech. Chosen from the menu and persisted; a change applies
-/// from the next launch because the model is loaded once at startup.
+/// Which model recognizes speech. Chosen from the menu and persisted; a change takes effect
+/// immediately (the new model loads in the background).
 public enum SpeechModel: String, CaseIterable, Sendable {
     /// `openai_whisper-small`: the default.
     case standard
