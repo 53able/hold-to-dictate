@@ -69,9 +69,7 @@ public final class PasteInserter: TextInserter, @unchecked Sendable {
             // Intentionally NOT marked transient and the previous clipboard is NOT restored:
             // the text stays on the clipboard so the user can paste it manually once the
             // secure field is left. The original clipboard contents are lost on this path.
-            pasteboard.clearContents()
-            pasteboard.setString(text, forType: .string)
-            return .leftOnClipboard(reason: "secure-input")
+            return leaveOnClipboard(text, reason: "secure-input")
         }
 
         // Capturing a large or promised clipboard can take seconds. If the caller already gave up
@@ -86,9 +84,9 @@ public final class PasteInserter: TextInserter, @unchecked Sendable {
         if ownAppFrontmost {
             // Same semantics as the secure-input path: Cmd+V would be delivered to this app, so
             // keep the text on the clipboard (not transient, previous clipboard not restored).
-            pasteboard.clearContents()
-            pasteboard.setString(text, forType: .string)
-            return .leftOnClipboard(reason: "own-app-frontmost")
+            // Checked after the capture, which can take seconds, so it reflects the app that
+            // would actually receive the keystroke.
+            return leaveOnClipboard(text, reason: "own-app-frontmost")
         }
         pasteboard.clearContents()
         pasteboard.declareTypes([.string, Self.transientType], owner: nil)
@@ -115,13 +113,19 @@ public final class PasteInserter: TextInserter, @unchecked Sendable {
         return .pasted
     }
 
+    private func leaveOnClipboard(_ text: String, reason: String) -> InsertOutcome {
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        return .leftOnClipboard(reason: reason)
+    }
+
     /// True when this process is the frontmost app. NSWorkspace is read on the main thread.
     @Sendable public static func isOwnAppFrontmost() -> Bool {
-        let check = {
-            NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier
-        }
-        if Thread.isMainThread { return check() }
-        return DispatchQueue.main.sync(execute: check)
+        onMain { NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier }
+    }
+
+    private static func onMain<T>(_ body: () -> T) -> T {
+        Thread.isMainThread ? body() : DispatchQueue.main.sync(execute: body)
     }
 
     /// ANSI 'V' virtual key, used when the active layout has no Latin 'v' (e.g. Cyrillic).
@@ -145,8 +149,7 @@ public final class PasteInserter: TextInserter, @unchecked Sendable {
     /// Virtual key that types "v" with no modifiers on the current layout, or 9 if none does.
     /// TIS must be called on the main thread.
     static func vKeyCode() -> CGKeyCode {
-        if Thread.isMainThread { return resolveVKeyCode() }
-        return DispatchQueue.main.sync { resolveVKeyCode() }
+        onMain { resolveVKeyCode() }
     }
 
     private static func resolveVKeyCode() -> CGKeyCode {

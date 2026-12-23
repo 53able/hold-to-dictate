@@ -58,28 +58,16 @@ func drawStatusIcon(_ icon: StatusIcon, in rect: NSRect) {
     NSGraphicsContext.restoreGraphicsState()
 }
 
-@MainActor private var baseImages: [StatusIcon: NSImage] = [:]
-
-extension StatusIcon: Hashable {}
-
+/// The menu bar image for `icon`. Idle and processing are template images, so they follow the
+/// menu bar's colour. `contentTintColor` does not colour a template image in the menu bar (it
+/// renders black), so the recording icon is a plain red image instead.
 @MainActor
 func statusImage(for icon: StatusIcon, accessibilityDescription: String) -> NSImage {
-    let base: NSImage
-    if let cached = baseImages[icon] {
-        base = cached
-    } else {
-        let image = NSImage(size: IconSpec.size, flipped: false) { rect in
-            drawStatusIcon(icon, in: rect)
-            return true
-        }
-        // `contentTintColor` does not colour a template image in the menu bar (it renders black),
-        // so the recording icon is a plain red image instead of a template.
-        image.isTemplate = icon != .recording
-        baseImages[icon] = image
-        base = image
+    let image = NSImage(size: IconSpec.size, flipped: false) { rect in
+        drawStatusIcon(icon, in: rect)
+        return true
     }
-    let copy = base.copy() as! NSImage
-    copy.isTemplate = icon != .recording
-    copy.accessibilityDescription = accessibilityDescription
-    return copy
+    image.isTemplate = icon != .recording
+    image.accessibilityDescription = accessibilityDescription
+    return image
 }

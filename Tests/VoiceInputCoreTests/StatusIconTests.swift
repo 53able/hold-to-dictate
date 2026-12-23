@@ -39,7 +39,6 @@ final class StatusIconTests: XCTestCase {
             let t = NSAffineTransform()
             t.scale(by: CGFloat(scale))
             t.concat()
-            NSColor.black.set()
             drawStatusIcon(icon, in: NSRect(x: 0, y: 0, width: 22, height: 18))
         }
         return rep
@@ -56,7 +55,7 @@ final class StatusIconTests: XCTestCase {
         return mask
     }
 
-    private func dump(_ rep: NSBitmapImageRep, name: String) {
+    private func dump(_ rep: NSBitmapImageRep, icon: StatusIcon) {
         guard let dir = ProcessInfo.processInfo.environment["STATUS_ICON_DUMP_DIR"] else { return }
         let url = URL(fileURLWithPath: dir, isDirectory: true)
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
@@ -66,17 +65,19 @@ final class StatusIconTests: XCTestCase {
                 bg.set()
                 NSRect(x: 0, y: 0, width: out.pixelsWide, height: out.pixelsHigh).fill()
                 let fg = label == "light" ? NSColor.black : NSColor.white
-                // Re-tint the template: use alpha of rep as mask.
+                // Re-tint the template icons (alpha of rep as mask); recording is drawn in its own red.
                 let tinted = NSImage(size: NSSize(width: rep.pixelsWide, height: rep.pixelsHigh))
                 tinted.addRepresentation(rep)
                 tinted.lockFocus()
-                fg.set()
-                NSRect(x: 0, y: 0, width: rep.pixelsWide, height: rep.pixelsHigh).fill(using: .sourceAtop)
+                if icon != .recording {
+                    fg.set()
+                    NSRect(x: 0, y: 0, width: rep.pixelsWide, height: rep.pixelsHigh).fill(using: .sourceAtop)
+                }
                 tinted.unlockFocus()
                 tinted.draw(in: NSRect(x: 0, y: 0, width: out.pixelsWide, height: out.pixelsHigh))
             }
             if let png = out.representation(using: .png, properties: [:]) {
-                try? png.write(to: url.appendingPathComponent("\(name)-\(label).png"))
+                try? png.write(to: url.appendingPathComponent("\(icon)-\(label).png"))
             }
         }
     }
@@ -131,14 +132,14 @@ final class StatusIconTests: XCTestCase {
     // MARK: criterion 2
 
     func testEveryPairOfStatesDiffersByAtLeast20PercentOfUnion() {
-        let masks = Dictionary(uniqueKeysWithValues: allIcons.map { icon -> (String, [Bool]) in
+        let masks = Dictionary(uniqueKeysWithValues: allIcons.map { icon -> (StatusIcon, [Bool]) in
             let rep = renderScaled(icon)
-            dump(rep, name: "\(icon)")
-            return ("\(icon)", opaqueMask(rep))
+            dump(rep, icon: icon)
+            return (icon, opaqueMask(rep))
         })
         let pairs: [(StatusIcon, StatusIcon)] = [(.idle, .recording), (.idle, .processing), (.recording, .processing)]
         for (a, b) in pairs {
-            let ma = masks["\(a)"]!, mb = masks["\(b)"]!
+            let ma = masks[a]!, mb = masks[b]!
             XCTAssertEqual(ma.count, mb.count)
             var diff = 0, union = 0
             for i in 0..<ma.count {

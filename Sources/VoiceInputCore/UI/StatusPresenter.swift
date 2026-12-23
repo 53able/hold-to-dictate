@@ -1,12 +1,10 @@
 import DictationCore
 
-enum StatusIcon: Equatable { case idle, recording, processing }
+enum StatusIcon { case idle, recording, processing }
 
-/// What the menu bar shows: the status-item icon, its tint, and the status line text.
+/// What the menu bar shows: the status-item icon and the status line text.
 struct StatusViewModel: Equatable {
-    enum Tint: Equatable { case recording, none }
     let icon: StatusIcon
-    let tint: Tint
     let text: String
 }
 
@@ -15,9 +13,9 @@ enum StatusPresenter {
     static func present(state: DictationState, status: AppStatus, loadingHint: String? = nil) -> StatusViewModel {
         switch state {
         case .recording:
-            return StatusViewModel(icon: .recording, tint: .recording, text: "状態: 録音中")
+            return StatusViewModel(icon: .recording, text: "状態: 録音中")
         case .processing:
-            return StatusViewModel(icon: .processing, tint: .none, text: "状態: 処理中")
+            return StatusViewModel(icon: .processing, text: "状態: 処理中")
         case .idle:
             let text: String
             if let modelError = status.modelError {
@@ -29,7 +27,7 @@ enum StatusPresenter {
             } else {
                 text = "状態: 待機中 (Option+Space で録音)"
             }
-            return StatusViewModel(icon: .idle, tint: .none, text: text)
+            return StatusViewModel(icon: .idle, text: text)
         }
     }
 }

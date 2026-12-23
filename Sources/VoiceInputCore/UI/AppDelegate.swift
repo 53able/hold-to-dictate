@@ -28,12 +28,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private var status = AppStatus()
+    /// Bumped on every model switch, so a load started for an earlier recognizer is recognised as stale.
+    private var modelGeneration = 0
+
+    /// The current recognizer with the user dictionary applied to its output.
+    private var dictionaryTranscriber: Transcriber {
+        DictionaryTranscriber(base: transcriber, apply: { [dictionary] in dictionary.apply($0) })
+    }
     private var pollTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         pipeline = DictationPipeline(
             recorder: Recorder(),
-            transcriber: DictionaryTranscriber(base: transcriber, apply: { [dictionary] in dictionary.apply($0) }),
+            transcriber: dictionaryTranscriber,
             liveInput: transcriber as? LiveAudioInput,
             cleaner: DictionaryCleaner(base: cleanupMode.makeCleaner(), apply: { [dictionary] in dictionary.apply($0) }),
             inserter: PasteInserter(),
@@ -63,17 +70,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func loadModel() {
         guard status.modelLoadStarted() else { return }
-        let loadingModel = speechModel
+        let generation = modelGeneration
         let loadingTranscriber = transcriber
         Task { [weak self] in
             guard let self else { return }
             do {
                 try await loadingTranscriber.prepare()
-                // The user may have switched models meanwhile; this result is then stale.
-                guard self.speechModel == loadingModel else { return }
+                // The user may have switched models meanwhile (even away and back, which makes a
+                // new recognizer of the same model); this result is then stale.
+                guard self.modelGeneration == generation else { return }
                 self.status.modelLoadSucceeded()
             } catch {
-                guard self.speechModel == loadingModel else { return }
+                guard self.modelGeneration == generation else { return }
                 let message = (error as? LocalizedError)?.errorDescription ?? "\(error)"
                 self.status.modelLoadFailed(message)
                 self.showNotice("モデルの読み込みに失敗しました: \(message)")
@@ -244,9 +252,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.save()
         transcriber = model.makeTranscriber()
         var dictationSettings = pipeline.settings
-        dictationSettings.transcriber = DictionaryTranscriber(base: transcriber, apply: { [dictionary] in dictionary.apply($0) })
+        dictationSettings.transcriber = dictionaryTranscriber
         dictationSettings.liveInput = transcriber as? LiveAudioInput
         pipeline.apply(dictationSettings)
+        modelGeneration += 1
         status.modelSwitched()
         loadModel()
         refreshStatus()
