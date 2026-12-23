@@ -1,5 +1,6 @@
-/** @type {import('semantic-release').GlobalConfig} */
-module.exports = {
+import type { GlobalConfig } from "semantic-release";
+
+export default {
   branches: ["main"],
   tagFormat: "v${version}",
   plugins: [
@@ -13,10 +14,11 @@ module.exports = {
       "@semantic-release/github",
       {
         assets: [
+          ...(process.env.UPDATE_PUBLIC_KEY ? [{ path: "dist/update.json", label: "Signed update manifest" }] : []),
           { path: "dist/HoldToDictate-*-macos.dmg", label: "HoldToDictate (macOS, ad-hoc signed)" },
           { path: "dist/HoldToDictate-*-macos.dmg.sha256", label: "SHA-256" },
         ],
       },
     ],
   ],
-};
+} satisfies GlobalConfig;

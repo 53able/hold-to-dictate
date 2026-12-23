@@ -25,6 +25,15 @@ for b in "$BIN"/*.bundle; do cp -R "$b" "$APP/Contents/Resources/"; done
 IDENTITY="${SIGN_IDENTITY:-$(security find-identity -v -p codesigning | sed -n 's/.*"\(Apple Development:[^"]*\)".*/\1/p' | head -1)}"
 IDENTITY="${IDENTITY:--}"
 echo "Signing with: $IDENTITY"
-codesign --force --deep --options runtime --entitlements Resources/HoldToDictate.entitlements --sign "$IDENTITY" "$APP"
-codesign --verify --verbose=2 "$APP"
+if [ -n "${UPDATE_PUBLIC_KEY:-}" ]; then
+  [[ "$UPDATE_PUBLIC_KEY" =~ ^[A-Za-z0-9+/]{43}=$ ]] || { echo "Invalid update public key" >&2; exit 1; }
+  /usr/libexec/PlistBuddy -c "Add :UpdatePublicKey string $UPDATE_PUBLIC_KEY" "$APP/Contents/Info.plist"
+  mkdir -p "$APP/Contents/Helpers"
+  swiftc -O -target "$(uname -m)-apple-macosx14.0" \
+    Sources/VoiceInputCore/Adapters/UpdateManifest.swift Sources/UpdateHelper/main.swift \
+    -o "$APP/Contents/Helpers/HoldToDictateUpdate"
+  codesign --force --options runtime --sign "$IDENTITY" "$APP/Contents/Helpers/HoldToDictateUpdate"
+fi
+codesign --force --options runtime --entitlements Resources/HoldToDictate.entitlements --sign "$IDENTITY" "$APP"
+codesign --verify --deep --strict --verbose=2 "$APP"
 echo "Built $APP"
