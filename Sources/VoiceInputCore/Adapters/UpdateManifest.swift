@@ -19,6 +19,21 @@ struct UpdateManifest: Decodable {
 
     static func verify(_ data: Data, publicKey: Data, bundleIdentifier: String,
                        currentVersion: String, operatingSystem: OperatingSystemVersion) throws -> Self? {
+        let release = try assessRelease(data, publicKey: publicKey, bundleIdentifier: bundleIdentifier,
+                                        currentVersion: currentVersion, operatingSystem: operatingSystem)
+        return release.canInstall ? release.manifest : nil
+    }
+
+    struct Release {
+        let manifest: UpdateManifest
+        let isNewer: Bool
+        let requiresNewerOS: Bool
+
+        var canInstall: Bool { isNewer && !requiresNewerOS }
+    }
+
+    static func assessRelease(_ data: Data, publicKey: Data, bundleIdentifier: String,
+                              currentVersion: String, operatingSystem: OperatingSystemVersion) throws -> Release {
         let decoder = JSONDecoder()
         let envelope = try decoder.decode(Envelope.self, from: data)
         let key = try Curve25519.Signing.PublicKey(rawRepresentation: publicKey)
@@ -38,9 +53,8 @@ struct UpdateManifest: Decodable {
         }
 
         let system = [operatingSystem.majorVersion, operatingSystem.minorVersion, operatingSystem.patchVersion]
-        guard installed.lexicographicallyPrecedes(version),
-              !system.lexicographicallyPrecedes(minimumOS) else { return nil }
-        return manifest
+        return Release(manifest: manifest, isNewer: installed.lexicographicallyPrecedes(version),
+                       requiresNewerOS: system.lexicographicallyPrecedes(minimumOS))
     }
 
     private static func components(_ version: String) -> [Int]? {

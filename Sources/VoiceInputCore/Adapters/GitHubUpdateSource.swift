@@ -10,11 +10,17 @@ struct GitHubUpdateSource {
         let envelope: Data
     }
 
+    struct CheckResult {
+        let version: String
+        let candidate: Candidate?
+        let requiresNewerOS: Bool
+    }
+
     let publicKey: Data
     let bundleIdentifier: String
     let currentVersion: String
 
-    func check(using session: URLSession = .shared) async throws -> Candidate? {
+    func check(using session: URLSession = .shared) async throws -> CheckResult {
         // GitHub's latest asset redirect can remain cached across publications.
         var url = Self.manifestURL
         url.append(queryItems: [URLQueryItem(name: "check", value: UUID().uuidString)])
@@ -23,7 +29,6 @@ struct GitHubUpdateSource {
         let (bytes, response) = try await session.bytes(for: request)
         guard let response = response as? HTTPURLResponse,
               response.url?.scheme == "https" else { throw FetchError.unexpectedResponse }
-        if response.statusCode == 404 { return nil }
         guard response.statusCode == 200 else { throw FetchError.unexpectedResponse }
 
         // The signed envelope contains metadata only. Bound memory use before decoding it.
@@ -33,10 +38,12 @@ struct GitHubUpdateSource {
             guard data.count < maximumBytes else { throw FetchError.oversizedManifest }
             data.append(byte)
         }
-        guard let manifest = try UpdateManifest.verify(data, publicKey: publicKey, bundleIdentifier: bundleIdentifier,
-                                         currentVersion: currentVersion,
-                                         operatingSystem: ProcessInfo.processInfo.operatingSystemVersion) else { return nil }
-        return Candidate(manifest: manifest, envelope: data)
+        let release = try UpdateManifest.assessRelease(data, publicKey: publicKey, bundleIdentifier: bundleIdentifier,
+                                                       currentVersion: currentVersion,
+                                                       operatingSystem: ProcessInfo.processInfo.operatingSystemVersion)
+        let candidate = release.canInstall ? Candidate(manifest: release.manifest, envelope: data) : nil
+        return CheckResult(version: release.manifest.version, candidate: candidate,
+                           requiresNewerOS: release.requiresNewerOS)
     }
 
     enum FetchError: Error {
