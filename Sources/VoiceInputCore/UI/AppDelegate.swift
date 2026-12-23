@@ -45,7 +45,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }()
     private var updateCandidate: GitHubUpdateSource.Candidate?
     private var updateTimer: Timer?
-    private var checkingUpdate = false
+    private lazy var updateStatus = UpdateStatus(defaults: settings.defaults, isAvailable: updateSource != nil)
     private var installingUpdate = false
     private var pollTimer: Timer?
 
@@ -73,13 +73,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.pipeline.handle(event)
         }
 
-        menuBar = MenuBarController(actions: makeMenuActions())
+        menuBar = MenuBarController(
+            actions: makeMenuActions(),
+            installedVersion: UpdateStatus.installedVersion(info: Bundle.main.infoDictionary ?? [:])
+        )
+        renderVersions()
         refreshAll()
         startPermissionPolling()
         if updateSource != nil {
-            checkForUpdates(manual: false)
+            checkForUpdates(.automatic)
             updateTimer = Timer.scheduledTimer(withTimeInterval: 86_400, repeats: true) { [weak self] _ in
-                Task { @MainActor in self?.checkForUpdates(manual: false) }
+                Task { @MainActor in self?.checkForUpdates(.automatic) }
             }
         }
         if let style = cleanupMode.cleanerStyle { LocalCleaner.prewarm(style: style) }
@@ -127,54 +131,79 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             correctLastInput: { [weak self] in self?.correctLastInput() },
             revealDictionary: { [weak self] in self?.revealDictionary() },
             revealMetrics: { [weak self] in self?.revealMetrics() },
-            checkForUpdates: updateSource == nil ? nil : { [weak self] in self?.checkForUpdates(manual: true) },
+            checkForUpdates: updateSource == nil ? nil : { [weak self] in self?.checkForUpdates(.manual) },
             installUpdate: { [weak self] in self?.installUpdate() },
             quit: { NSApplication.shared.terminate(nil) },
             menuWillOpen: { [weak self] in self?.menuWillOpen() }
         )
     }
 
-    private func checkForUpdates(manual: Bool) {
-        guard let updateSource, !checkingUpdate, !installingUpdate else { return }
-        checkingUpdate = true
+    private func renderVersions() {
+        menuBar.renderVersions(
+            latest: updateStatus.versionText,
+            candidate: updateCandidate?.manifest.version,
+            canInstall: !updateStatus.isChecking && !installingUpdate
+        )
+    }
+
+    private func checkForUpdates(_ trigger: UpdateStatus.Trigger) {
+        guard let updateSource, !installingUpdate, updateStatus.begin(trigger) else { return }
+        renderVersions()
         Task {
-            defer { checkingUpdate = false }
+            let notice: String?
             do {
-                let previous = updateCandidate?.manifest.version
-                updateCandidate = try await updateSource.check()
-                let version = updateCandidate?.manifest.version
-                menuBar.renderUpdate(version: version)
-                if let version, manual || previous != version {
-                    showNotice("バージョン \(version) を利用できます")
-                } else if manual, version == nil {
-                    showNotice("最新バージョンです")
-                }
+                let result = try await updateSource.check()
+                updateCandidate = result.candidate
+                notice = updateStatus.succeeded(
+                    version: result.version,
+                    installed: updateSource.currentVersion,
+                    canInstall: result.candidate != nil,
+                    requiresNewerOS: result.requiresNewerOS
+                )
             } catch {
                 updateCandidate = nil
-                menuBar.renderUpdate(version: nil)
-                if manual { showNotice("アップデートを確認できませんでした") }
+                notice = updateStatus.failed()
             }
+            renderVersions()
+            if let notice { showNotice(notice) }
         }
     }
 
     private func installUpdate() {
-        guard let updateSource, let candidate = updateCandidate, !installingUpdate, !checkingUpdate else { return }
+        guard let updateSource, let candidate = updateCandidate, !installingUpdate, !updateStatus.isChecking else { return }
         guard pipeline.state == .idle else {
             showNotice("音声入力の処理が完了してから更新してください")
             return
         }
         installingUpdate = true
+        renderVersions()
         showNotice("アップデートを準備しています…")
         Task {
-            defer { installingUpdate = false }
+            defer {
+                installingUpdate = false
+                renderVersions()
+            }
+            let result: GitHubUpdateSource.CheckResult
             do {
-                guard let current = try await updateSource.check(),
-                      current.envelope == candidate.envelope else {
-                    showNotice("更新内容が変わりました。アップデートを確認してください")
-                    updateCandidate = nil
-                    menuBar.renderUpdate(version: nil)
-                    return
-                }
+                result = try await updateSource.check()
+            } catch {
+                updateCandidate = nil
+                _ = updateStatus.failed()
+                showNotice("アップデートを確認できませんでした")
+                return
+            }
+            _ = updateStatus.succeeded(
+                version: result.version,
+                installed: updateSource.currentVersion,
+                canInstall: result.candidate != nil,
+                requiresNewerOS: result.requiresNewerOS
+            )
+            guard let current = result.candidate, current.envelope == candidate.envelope else {
+                updateCandidate = nil
+                showNotice("更新内容が変わりました。アップデートを確認してください")
+                return
+            }
+            do {
                 let (download, response) = try await URLSession.shared.download(from: candidate.manifest.downloadURL)
                 defer { try? FileManager.default.removeItem(at: download) }
                 guard let http = response as? HTTPURLResponse, http.statusCode == 200,
@@ -309,6 +338,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Menu actions
 
     private func menuWillOpen() {
+        checkForUpdates(.menu)
         dictionary.reload()  // picks up hand edits of the dictionary file
         refreshAll()
         tryStartHotkey()

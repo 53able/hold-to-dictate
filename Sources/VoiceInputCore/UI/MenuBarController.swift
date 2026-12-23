@@ -23,6 +23,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let actions: Actions
     private let statusItem: NSStatusItem
     private let menu = NSMenu()
+    private let latestVersionItem = NSMenuItem()
     private let updateItem = NSMenuItem()
     private let stateItem = NSMenuItem()
     private let notificationItem = NSMenuItem()
@@ -33,16 +34,16 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private var permissionItems: [PermissionKind: NSMenuItem] = [:]
     private var bannerClearTask: Task<Void, Never>?
 
-    init(actions: Actions) {
+    init(actions: Actions, installedVersion: String) {
         self.actions = actions
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         super.init()
-        buildMenu()
+        buildMenu(installedVersion: installedVersion)
     }
 
     // MARK: - Menu construction
 
-    private func buildMenu() {
+    private func buildMenu(installedVersion: String) {
         menu.delegate = self
         menu.autoenablesItems = false
 
@@ -109,6 +110,13 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         menu.addItem(notificationItem)
 
         menu.addItem(.separator())
+        let installedVersionItem = NSMenuItem(
+            title: "現在のバージョン  \(installedVersion)", action: nil, keyEquivalent: ""
+        )
+        installedVersionItem.isEnabled = false
+        menu.addItem(installedVersionItem)
+        latestVersionItem.isEnabled = false
+        menu.addItem(latestVersionItem)
         if actions.checkForUpdates != nil {
             let check = NSMenuItem(title: "アップデートを確認…", action: #selector(checkForUpdates), keyEquivalent: "")
             check.target = self
@@ -125,9 +133,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         statusItem.menu = menu
     }
 
-    func renderUpdate(version: String?) {
-        updateItem.isHidden = version == nil
-        if let version { updateItem.title = "\(version) に更新して再起動" }
+    func renderVersions(latest: String, candidate: String?, canInstall: Bool) {
+        latestVersionItem.title = "最新バージョン  \(latest)"
+        updateItem.isHidden = candidate == nil
+        updateItem.isEnabled = canInstall && candidate != nil
+        if let candidate { updateItem.title = "\(candidate) に更新して再起動" }
     }
 
     // MARK: - Rendering
