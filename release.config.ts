@@ -1,5 +1,6 @@
-/** @type {import('semantic-release').GlobalConfig} */
-module.exports = {
+import type { GlobalConfig } from "semantic-release";
+
+export default {
   branches: ["main"],
   tagFormat: "v${version}",
   plugins: [
@@ -20,4 +21,4 @@ module.exports = {
       },
     ],
   ],
-};
+} satisfies GlobalConfig;
