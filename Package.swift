@@ -25,7 +25,7 @@ let package = Package(
             ],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
-        // Thin executable: main.swift only. Bundled into HoldToDictate.app by Scripts/build-app.sh.
+        // Thin executable: main.swift only. Bundled into HoldToDictate.app by Scripts/build_app.py.
         .executableTarget(
             name: "HoldToDictate",
             dependencies: ["VoiceInputCore"],

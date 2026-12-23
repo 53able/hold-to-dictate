@@ -8,7 +8,7 @@ export default {
     ["@semantic-release/release-notes-generator", { preset: "conventionalcommits", presetConfig: {} }],
     [
       "@semantic-release/exec",
-      { prepareCmd: "Scripts/package-release.sh ${nextRelease.version}" },
+      { prepareCmd: "env -u VIRTUAL_ENV -u CONDA_PREFIX uv run --no-project python -I Scripts/package_release.py ${nextRelease.version}" },
     ],
     [
       "@semantic-release/github",
