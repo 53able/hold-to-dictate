@@ -49,8 +49,10 @@ def main(argv):
     build_env.update(APP_VERSION=version, SIGN_IDENTITY="-")
     run(sys.executable, "-I", str(HERE / "build_app.py"), env=build_env)
 
-    if DIST.exists():
+    if not DIST.is_symlink() and DIST.is_dir():
         shutil.rmtree(DIST)
+    else:
+        DIST.unlink(missing_ok=True)
     DIST.mkdir()
     dmg = DIST / ("HoldToDictate-%s-macos.dmg" % version)
     with tempfile.TemporaryDirectory() as stage:

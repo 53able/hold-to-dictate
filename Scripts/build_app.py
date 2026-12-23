@@ -58,8 +58,10 @@ def main():
 
     contents = APP / "Contents"
     plist = contents / "Info.plist"
-    if APP.exists() or APP.is_symlink():
+    if not APP.is_symlink() and APP.is_dir():
         shutil.rmtree(APP)
+    else:
+        APP.unlink(missing_ok=True)
     (contents / "MacOS").mkdir(parents=True)
     (contents / "Resources").mkdir(parents=True)
     shutil.copy(bin_dir / "HoldToDictate", contents / "MacOS" / "HoldToDictate")
