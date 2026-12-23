@@ -45,7 +45,7 @@ final class PasteSafetyTests: XCTestCase {
             secureInputCheck: { false },
             ownAppFrontmostCheck: {
                 withUnsafeCurrentTask { $0?.cancel() }
-                return false
+                return true
             },
             keystroke: { keypresses.capture() },
             pasteDelay: 0
