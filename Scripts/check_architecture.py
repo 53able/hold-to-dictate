@@ -1,4 +1,8 @@
-"""Architecture checker for Domain/ and Application/ (run via Scripts/check-architecture.sh).
+"""Architecture checker for Domain/ and Application/.
+
+Usage:
+    env -u VIRTUAL_ENV -u CONDA_PREFIX uv run --no-project python -I \
+        Scripts/check_architecture.py [--root <dir>] [--allowlist <file>]
 
 Checks, for every *.swift file under <root>/Domain and <root>/Application:
   (a) no `import` of AppKit/CoreGraphics/AVFoundation/Carbon/ApplicationServices/WhisperKit/FoundationModels

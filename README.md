@@ -1,4 +1,4 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<img src="Resources/AppIcon.png" width="64" height="64" alt="HoldToDictate のアプリアイコン">
 
 # hold-to-dictate
 
@@ -38,8 +38,10 @@ macOS 26 以上の対応環境では、メニューバーの「音声認識モ�
 
 ## ビルド
 
+ソースからのアプリのビルド、アーキテクチャチェック、配布物の作成には uv が必要です。リポジトリのルートで以下のコマンドを実行してください。uv は `.python-version` で指定した系列の Python を使い、未導入なら初回実行時にダウンロードします。`env -u` はこの実行に限り、シェルで有効になっている仮想環境や Conda 環境の指定を外します。
+
 ```sh
-Scripts/build-app.sh          # build/HoldToDictate.app を生成して署名
+env -u VIRTUAL_ENV -u CONDA_PREFIX uv run --no-project python -I Scripts/build_app.py
 open build/HoldToDictate.app
 ```
 
@@ -69,14 +71,14 @@ open build/HoldToDictate.app
 依存の向きは UI / Adapters → Application → Domain の一方向。内側の層（Domain / Application）は、Adapters の具象型や OS 固有の型（AppKit、WhisperKit など）を参照しない。次の 2 つで守る。
 
 - コンパイラ: `DictationCore` ターゲットは依存を持たないため、WhisperKit や Adapters の型を参照するとビルドが通らない。
-- `Scripts/check-architecture.sh`: `Sources/DictationCore` の Domain / Application を走査し、禁止された `import`（AppKit、AVFoundation、WhisperKit、FoundationModels など）と、禁止シンボル（Adapters の具象型名、`UserDefaults`、`FileManager`、AppKit の型）の参照を検出する。既知の違反は `Scripts/architecture-allowlist.txt` に登録できる（登録した件数を超える違反と、該当しなくなった古いエントリは失敗扱い。現在は登録なし）。チェッカー自体の自己テストは `Scripts/test-check-architecture.sh`。
+- `Scripts/check_architecture.py`: `Sources/DictationCore` の Domain / Application を走査し、禁止された `import`（AppKit、AVFoundation、WhisperKit、FoundationModels など）と、禁止シンボル（Adapters の具象型名、`UserDefaults`、`FileManager`、AppKit の型）の参照を検出する。既知の違反は `Scripts/architecture-allowlist.txt` に登録できる（登録した件数を超える違反と、該当しなくなった古いエントリは失敗扱い。現在は登録なし）。チェッカー自体の自己テストは `Scripts/test_check_architecture.py`。
 
 CI（`.github/workflows/ci.yml`）はプルリクエストで `swift test`、チェッカーの自己テスト、アーキテクチャチェックを実行する。ローカルでは次のとおり。
 
 ```sh
 swift test
-Scripts/test-check-architecture.sh
-Scripts/check-architecture.sh
+env -u VIRTUAL_ENV -u CONDA_PREFIX uv run --no-project python -I Scripts/test_check_architecture.py
+env -u VIRTUAL_ENV -u CONDA_PREFIX uv run --no-project python -I Scripts/check_architecture.py
 ```
 
 ## 使い方
@@ -142,7 +144,7 @@ jq -s '[.[].releaseToOutputMs] | sort | {p50: .[length*0.5|floor], p95: .[length
 
 ## 既知の制限
 
-- 実マイク・実アプリでの動作確認は未実施。ユニットテスト（`swift test`）はフェイクを使ったパイプライン、状態遷移、後処理が対象で、録音・イベントタップ・貼り付け・モデル推論の実機動作は含まない。
+- 実マイク・実アプリでの動作確認は未実施。自動テスト（`swift test`）では、音声入力パイプライン、貼り付け時の保護、署名付き更新の検証を確認する。実マイクでの録音、イベントタップ、実アプリへの貼り付け、モデル推論の確認は手動受け入れテストを参照。
 - WhisperKit の先行処理は 0.6 秒以上の間で区切り、区間ごとに認識・整形する。文の途中で長く間を置くと、そこに句点が入ったり、前後のつながりを踏まえた整形にならなかったりすることがある。気になる場合はメニューの「先行処理（高速）」をオフにする。
 - 通知はメニューバーのタイトル表示とメニュー内の 1 行で行い、システム通知は使わない。
 - ホットキーは Option+Space 固定。Fn 単体キーは未対応。
@@ -174,7 +176,7 @@ jq -s '[.[].releaseToOutputMs] | sort | {p50: .[length*0.5|floor], p95: .[length
 配布物は ad-hoc 署名です（Apple Developer ID での署名・公証はしていません）。
 
 - 配布物の起動手順と制限は「インストール」を参照してください。
-- ローカルで配布物を作るには `Scripts/package-release.sh <version>` を実行します（`dist/` に出力）。
+- ローカルで配布物を作るには `env -u VIRTUAL_ENV -u CONDA_PREFIX uv run --no-project python -I Scripts/package_release.py <version>` を実行します（`dist/` に出力）。
 
 ### アプリ内アップデート
 

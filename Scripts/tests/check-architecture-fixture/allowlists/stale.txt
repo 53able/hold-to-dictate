@@ -1,3 +1,0 @@
-# stale second entry
-Domain/Legacy.swift:LocalCleaner:2:1b
-Domain/Legacy.swift:Recorder:1:1b

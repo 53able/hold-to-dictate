@@ -1,2 +1,0 @@
-# exact count
-Domain/Legacy.swift:LocalCleaner:2:1b
