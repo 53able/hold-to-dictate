@@ -22,14 +22,12 @@ Option+Space を押している間だけ録音し、認識・整形したテキ�
 ```sh
 shasum -a 256 -c HoldToDictate-<version>-macos.dmg.sha256   # 任意: 同じ Release の SHA-256 ファイルと照合
 open HoldToDictate-<version>-macos.dmg                       # 開いたウィンドウで HoldToDictate.app を Applications へドラッグ
-xattr -cr /Applications/HoldToDictate.app                    # 隔離属性を外す（未署名扱いで止められるため）
 open /Applications/HoldToDictate.app
 ```
 
-- 配布物は ad-hoc 署名です。Apple Developer ID での署名と公証はしていないため、Gatekeeper に止められます。`xattr -cr` の代わりに、右クリックの「開く」でも起動できます。
+- 配布物はアドホック署名です。初回起動時に macOS が承認を求めた場合は、配布元を確認してから「プライバシーとセキュリティ」で承認します。
 - 署名がバージョンごとに変わるため、更新のたびにマイク・アクセシビリティ・入力監視を再度許可する必要があります。
-- Release に添付するのは DMG のみです。以前の `HoldToDictate-<version>-macos.zip` は添付しません。
-- DMG を開いただけでは隔離属性は外れません。Applications へコピーしたアプリに `xattr -cr` を実行するか、右クリックの「開く」で起動してください。
+- Release には DMG と SHA-256 ファイルを添付します。アプリ内更新を有効にしたリリースには署名済みの更新情報も添付します。以前の `HoldToDictate-<version>-macos.zip` は添付しません。
 - 動作確認は開発者の環境のみです（「既知の制限」を参照）。
 
 ## Apple SpeechAnalyzer（日本語・試験提供）
@@ -177,6 +175,13 @@ jq -s '[.[].releaseToOutputMs] | sort | {p50: .[length*0.5|floor], p95: .[length
 
 - 配布物の起動手順と制限は「インストール」を参照してください。
 - ローカルで配布物を作るには `Scripts/package-release.sh <version>` を実行します（`dist/` に出力）。
+
+### アプリ内アップデート
+
+最初の対応版を DMG から書き込み可能な Applications フォルダに配置します。初回起動時に macOS が承認を求めた場合は、配布元を確認したうえで利用者自身が承認します。その後は起動時と起動中の定期チェックのほか、メニューバーの「アップデートを確認…」から確認できます。「バージョンに更新して再起動」を選ぶとダウンロードを開始します。再起動後にマイクなどの権限が必要な場合は、メニューに従って再許可してください。
+
+配布時は更新用 Ed25519 鍵の32バイトの公開鍵を Base64 で GitHub Actions の変数 `UPDATE_PUBLIC_KEY` に登録し、対応する32バイトの秘密鍵を Base64 でシークレット `UPDATE_PRIVATE_KEY` に登録します。公開鍵は配布アプリに組み込まれます。鍵を設定したリリースには署名済みの `update.json` が添付されます。両方の設定が空の場合は従来の DMG 配布になります。既存の対応版は組み込まれた公開鍵を使うため、鍵の変更や紛失時には新しい対応版を DMG から導入する必要があります。
+
 
 ## ライセンス
 

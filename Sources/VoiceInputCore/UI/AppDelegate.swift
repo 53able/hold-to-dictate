@@ -35,6 +35,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var dictionaryTranscriber: Transcriber {
         DictionaryTranscriber(base: transcriber, apply: { [dictionary] in dictionary.apply($0) })
     }
+    private lazy var updateSource: GitHubUpdateSource? = {
+        guard let encoded = Bundle.main.object(forInfoDictionaryKey: "UpdatePublicKey") as? String,
+              let key = Data(base64Encoded: encoded),
+              let identifier = Bundle.main.bundleIdentifier,
+              let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        else { return nil }
+        return GitHubUpdateSource(publicKey: key, bundleIdentifier: identifier, currentVersion: version)
+    }()
+    private var updateCandidate: GitHubUpdateSource.Candidate?
+    private var updateTimer: Timer?
+    private var checkingUpdate = false
+    private var installingUpdate = false
     private var pollTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -64,6 +76,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menuBar = MenuBarController(actions: makeMenuActions())
         refreshAll()
         startPermissionPolling()
+        if updateSource != nil {
+            checkForUpdates(manual: false)
+            updateTimer = Timer.scheduledTimer(withTimeInterval: 86_400, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.checkForUpdates(manual: false) }
+            }
+        }
         if let style = cleanupMode.cleanerStyle { LocalCleaner.prewarm(style: style) }
         loadModel()
     }
@@ -109,9 +127,84 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             correctLastInput: { [weak self] in self?.correctLastInput() },
             revealDictionary: { [weak self] in self?.revealDictionary() },
             revealMetrics: { [weak self] in self?.revealMetrics() },
+            checkForUpdates: updateSource == nil ? nil : { [weak self] in self?.checkForUpdates(manual: true) },
+            installUpdate: { [weak self] in self?.installUpdate() },
             quit: { NSApplication.shared.terminate(nil) },
             menuWillOpen: { [weak self] in self?.menuWillOpen() }
         )
+    }
+
+    private func checkForUpdates(manual: Bool) {
+        guard let updateSource, !checkingUpdate, !installingUpdate else { return }
+        checkingUpdate = true
+        Task {
+            defer { checkingUpdate = false }
+            do {
+                let previous = updateCandidate?.manifest.version
+                updateCandidate = try await updateSource.check()
+                let version = updateCandidate?.manifest.version
+                menuBar.renderUpdate(version: version)
+                if let version, manual || previous != version {
+                    showNotice("バージョン \(version) を利用できます")
+                } else if manual, version == nil {
+                    showNotice("最新バージョンです")
+                }
+            } catch {
+                updateCandidate = nil
+                menuBar.renderUpdate(version: nil)
+                if manual { showNotice("アップデートを確認できませんでした") }
+            }
+        }
+    }
+
+    private func installUpdate() {
+        guard let updateSource, let candidate = updateCandidate, !installingUpdate, !checkingUpdate else { return }
+        guard pipeline.state == .idle else {
+            showNotice("音声入力の処理が完了してから更新してください")
+            return
+        }
+        installingUpdate = true
+        showNotice("アップデートを準備しています…")
+        Task {
+            defer { installingUpdate = false }
+            do {
+                guard let current = try await updateSource.check(),
+                      current.envelope == candidate.envelope else {
+                    showNotice("更新内容が変わりました。アップデートを確認してください")
+                    updateCandidate = nil
+                    menuBar.renderUpdate(version: nil)
+                    return
+                }
+                let (download, response) = try await URLSession.shared.download(from: candidate.manifest.downloadURL)
+                defer { try? FileManager.default.removeItem(at: download) }
+                guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+                      http.url?.scheme == "https" else { throw GitHubUpdateSource.FetchError.unexpectedResponse }
+                let manifestFile = download.appendingPathExtension("manifest")
+                try candidate.envelope.write(to: manifestFile, options: .atomic)
+                defer { try? FileManager.default.removeItem(at: manifestFile) }
+                let helper = Process()
+                helper.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/HoldToDictateUpdate")
+                helper.arguments = [String(ProcessInfo.processInfo.processIdentifier), manifestFile.path, download.path]
+                let readiness = Pipe()
+                helper.standardOutput = readiness
+                let reader = readiness.fileHandleForReading
+                reader.readabilityHandler = { file in
+                    let data = file.availableData
+                    file.readabilityHandler = nil
+                    guard data == Data("ready\n".utf8) else { return }
+                    Task { @MainActor in NSApplication.shared.terminate(nil) }
+                }
+                defer { reader.readabilityHandler = nil }
+                let status: Int32 = try await withCheckedThrowingContinuation { continuation in
+                    helper.terminationHandler = { continuation.resume(returning: $0.terminationStatus) }
+                    do { try helper.run() }
+                    catch { continuation.resume(throwing: error) }
+                }
+                if status != 0 { showNotice("アップデートに失敗しました。もう一度お試しください") }
+            } catch {
+                showNotice("アップデートに失敗しました。もう一度お試しください")
+            }
+        }
     }
 
     // MARK: - Refresh
@@ -188,6 +281,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Reason recording cannot start, or nil: model not ready, or microphone permission missing.
     /// Requests the mic permission on first use.
     private func recordingBlocker() -> String? {
+        if installingUpdate { return "アップデートが完了するまでお待ちください" }
         if let modelError = status.modelError {
             loadModel()  // retry; the next press succeeds if it works this time
             return "モデルの読み込みに失敗しました。再読み込みします: \(modelError)"

@@ -14,6 +14,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         var correctLastInput: () -> Void
         var revealDictionary: () -> Void
         var revealMetrics: () -> Void
+        var checkForUpdates: (() -> Void)?
+        var installUpdate: () -> Void
         var quit: () -> Void
         var menuWillOpen: () -> Void
     }
@@ -21,6 +23,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let actions: Actions
     private let statusItem: NSStatusItem
     private let menu = NSMenu()
+    private let updateItem = NSMenuItem()
     private let stateItem = NSMenuItem()
     private let notificationItem = NSMenuItem()
     private var cleanupItems: [CleanupMode: NSMenuItem] = [:]
@@ -106,11 +109,25 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         menu.addItem(notificationItem)
 
         menu.addItem(.separator())
+        if actions.checkForUpdates != nil {
+            let check = NSMenuItem(title: "アップデートを確認…", action: #selector(checkForUpdates), keyEquivalent: "")
+            check.target = self
+            menu.addItem(check)
+            updateItem.target = self
+            updateItem.action = #selector(installUpdate)
+            updateItem.isHidden = true
+            menu.addItem(updateItem)
+        }
         let quit = NSMenuItem(title: "終了", action: #selector(quit), keyEquivalent: "q")
         quit.target = self
         menu.addItem(quit)
 
         statusItem.menu = menu
+    }
+
+    func renderUpdate(version: String?) {
+        updateItem.isHidden = version == nil
+        if let version { updateItem.title = "\(version) に更新して再起動" }
     }
 
     // MARK: - Rendering
@@ -178,6 +195,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     @objc private func correctLastInput() { actions.correctLastInput() }
     @objc private func revealDictionary() { actions.revealDictionary() }
     @objc private func revealMetrics() { actions.revealMetrics() }
+    @objc private func checkForUpdates() { actions.checkForUpdates?() }
+    @objc private func installUpdate() { actions.installUpdate() }
     @objc private func quit() { actions.quit() }
 
     private static func label(for kind: PermissionKind) -> String {

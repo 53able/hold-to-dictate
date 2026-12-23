@@ -30,5 +30,12 @@ jobs:
         run: swift test
       - name: Release
         env:
+          UPDATE_PUBLIC_KEY: ${{ vars.UPDATE_PUBLIC_KEY }}
+          UPDATE_PRIVATE_KEY: ${{ secrets.UPDATE_PRIVATE_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: npx --yes -p semantic-release@26 -p @semantic-release/exec@8 semantic-release
+        run: |
+          if [[ -n "$UPDATE_PUBLIC_KEY" && -z "$UPDATE_PRIVATE_KEY" ]] || [[ -z "$UPDATE_PUBLIC_KEY" && -n "$UPDATE_PRIVATE_KEY" ]]; then
+            echo "Configure both update signing keys or neither."
+            exit 1
+          fi
+          npx --yes -p semantic-release@26 -p @semantic-release/exec@8 semantic-release
