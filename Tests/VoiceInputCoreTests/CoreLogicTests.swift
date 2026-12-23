@@ -120,6 +120,13 @@ private struct FakeTranscriber: Transcriber {
     func prepare() async throws {}
     func transcribe(_ clip: AudioClip, language: String?) async throws -> String { text }
 }
+@MainActor
+private final class FakeLiveInput: LiveAudioInput {
+    private(set) var recordingsStarted = 0
+    func beginRecording() { recordingsStarted += 1 }
+    func updateRecording(_ samples: [Float]) {}
+    func cancelRecording() {}
+}
 private struct FakeCleaner: Cleaner {
     var result: Result<String, Error>
     func clean(_ text: String) async throws -> String { try result.get() }
@@ -181,5 +188,47 @@ final class DictationPipelineTests: XCTestCase {
         XCTAssertTrue(r.inserted.isEmpty)
         XCTAssertTrue(r.metrics.isEmpty)
         XCTAssertEqual(r.state, .idle)
+    }
+
+    func testModelSwitchPreservesInFlightIncrementalRecording() async {
+        await assertModelSwitchKeepsInFlightRecording(incremental: true)
+    }
+
+    func testModelSwitchPreservesInFlightWholeClipRecording() async {
+        await assertModelSwitchKeepsInFlightRecording(incremental: false)
+    }
+
+    func testModelSwitchPreservesInFlightRecordingWithLiveInput() async {
+        let liveInput = FakeLiveInput()
+        await assertModelSwitchKeepsInFlightRecording(incremental: true, liveInput: liveInput)
+        XCTAssertEqual(liveInput.recordingsStarted, 1)
+    }
+
+    private func assertModelSwitchKeepsInFlightRecording(
+        incremental: Bool, liveInput: FakeLiveInput? = nil, file: StaticString = #filePath, line: UInt = #line
+    ) async {
+        let inserter = FakeInserter()
+        let pipeline = DictationPipeline(
+            recorder: FakeRecorder(seconds: 1), transcriber: FakeTranscriber(text: "旧モデル"),
+            liveInput: liveInput, cleaner: FakeCleaner(result: .failure(Boom())),
+            inserter: inserter, metrics: FakeMetrics(), isCleanupEnabled: false, incrementalEnabled: incremental,
+            notify: { XCTFail("Unexpected notice: \($0)", file: file, line: line) }
+        )
+        pipeline.handle(.pressed)
+        XCTAssertEqual(pipeline.state, .recording, file: file, line: line)
+
+        var settings = pipeline.settings
+        settings.transcriber = FakeTranscriber(text: "新モデル")
+        settings.liveInput = nil
+        pipeline.apply(settings)
+
+        pipeline.handle(.released)
+        await pipeline.waitUntilIdle()
+        XCTAssertEqual(inserter.inserted, ["旧モデル"], file: file, line: line)
+
+        pipeline.handle(.pressed)
+        pipeline.handle(.released)
+        await pipeline.waitUntilIdle()
+        XCTAssertEqual(inserter.inserted.last, "新モデル", file: file, line: line)
     }
 }

@@ -36,6 +36,8 @@ public final class DictationPipeline {
     /// user can correct it and teach the dictionary; never written to disk or the metrics log.
     public private(set) var lastInsertedText: String?
 
+    /// Keep the recognizer paired with its live input until the key is released.
+    private var recordingTranscriber: Transcriber?
     /// The live input of the recording in progress; fixed at its start even if the settings change.
     private var recordingLiveInput: LiveAudioInput?
     private let recorder: AudioRecording
@@ -129,6 +131,7 @@ public final class DictationPipeline {
         }
         do {
             try recorder.start()
+            recordingTranscriber = settings.transcriber
             state = .recording
         } catch {
             notify("録音を開始できません: \(SegmentRunner.describe(error))")
@@ -140,7 +143,7 @@ public final class DictationPipeline {
             recordingLiveInput = liveInput
             liveInput.beginRecording()
         } else {
-            session = IncrementalSegmenter(config: currentConfig(), planner: SegmentPlanner(pauseDuration: pauseDuration),
+            session = IncrementalSegmenter(config: currentConfig(transcriber: settings.transcriber), planner: SegmentPlanner(pauseDuration: pauseDuration),
                                            transcriptionTimeout: transcriptionLimit)
         }
         monitor = Task { [weak self] in
@@ -153,7 +156,8 @@ public final class DictationPipeline {
     }
 
     private func stopAndProcess() {
-        guard state == .recording else { return }
+        guard state == .recording, let recordingTranscriber else { return }
+        self.recordingTranscriber = nil
         let releasedAt = SegmentRunner.nowNanos()
         let session = self.session
         self.session = nil
@@ -169,7 +173,7 @@ public final class DictationPipeline {
         }
         state = .processing
         recordingLiveInput = nil
-        let config = session?.config ?? currentConfig()
+        let config = session?.config ?? currentConfig(transcriber: recordingTranscriber)
         currentTask = Task { [weak self] in
             await self?.process(clip: clip, releasedAt: releasedAt, session: session, config: config)
             self?.state = .idle
@@ -280,8 +284,8 @@ public final class DictationPipeline {
         metrics.record(metric)
     }
 
-    private func currentConfig() -> SegmentConfig {
-        SegmentConfig(transcriber: settings.transcriber, cleaner: isCleanupEnabled ? cleaner : nil,
+    private func currentConfig(transcriber: Transcriber) -> SegmentConfig {
+        SegmentConfig(transcriber: transcriber, cleaner: isCleanupEnabled ? cleaner : nil,
                       language: language, cleanerTimeout: cleanerTimeout)
     }
 
