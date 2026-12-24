@@ -129,13 +129,13 @@ final class MinutesPresentationTests: XCTestCase {
         ), installedVersion: "test", statusItem: item)
         let button = try XCTUnwrap(item.button)
         let settings = AppSettings()
-        menu.renderMinutes(recording: true, elapsed: nil, reason: nil, recovery: nil, settings: settings)
+        menu.renderMinutes(recording: true, elapsed: nil, delivery: "→ エディタ", reason: nil, recovery: nil, settings: settings)
         menu.renderStatus(.init(icon: .idle, text: "待機中"), cleanupMode: .off, speechModel: .standard,
                           incrementalEnabled: false, dockVisible: false)
         XCTAssertTrue(button.title.contains("00:00"))
         XCTAssertEqual(button.image?.isTemplate, false)
         menu.showNotice("通知")
-        menu.renderMinutes(recording: true, elapsed: "05:00", reason: nil, recovery: nil, settings: settings)
+        menu.renderMinutes(recording: true, elapsed: "05:00", delivery: "→ エディタ", reason: nil, recovery: nil, settings: settings)
         XCTAssertTrue(button.title.contains("録音中 05:00"))
         XCTAssertTrue(button.title.contains("⚠︎"))
         XCTAssertEqual(button.imagePosition, .imageLeft)
@@ -144,8 +144,9 @@ final class MinutesPresentationTests: XCTestCase {
         XCTAssertTrue(stopItem.isEnabled)
         XCTAssertTrue(NSApplication.shared.sendAction(try XCTUnwrap(stopItem.action), to: stopItem.target, from: stopItem))
         XCTAssertEqual(toggleCount, 1)
-        menu.renderMinutes(recording: false, elapsed: nil, reason: nil, recovery: nil, settings: settings)
+        menu.renderMinutes(recording: false, elapsed: nil, delivery: "入力待ち 1件", reason: nil, recovery: nil, settings: settings)
         XCTAssertFalse(button.title.contains("録音中"))
+        XCTAssertTrue(button.title.contains("入力待ち 1件"))
         XCTAssertEqual(button.image?.isTemplate, true)
     }
 }

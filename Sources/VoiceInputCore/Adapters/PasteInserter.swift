@@ -88,17 +88,45 @@ public final class PasteInserter: TextInserter, @unchecked Sendable {
             // would actually receive the keystroke.
             return leaveOnClipboard(text, reason: "own-app-frontmost")
         }
-        pasteboard.clearContents()
-        pasteboard.declareTypes([.string, Self.transientType], owner: nil)
-        pasteboard.setString(text, forType: .string)
-        pasteboard.setData(Data(), forType: Self.transientType)
-        let changeCountAfterWrite = pasteboard.changeCount
+        let changeCountAfterWrite = placeTransient(text)
 
         guard keystroke() else {
             // Same as the secure-input path: leave the text for a manual paste (original lost).
             return .leftOnClipboard(reason: "event-failed")
         }
 
+        await restoreAfterPaste(snapshot, changeCount: changeCountAfterWrite)
+        return .pasted
+    }
+
+    /// Pastes only if `isAllowed` still holds just before Cmd+V. Returns false when nothing was
+    /// sent; the previous clipboard is then restored instead of being replaced by `text`.
+    func paste(_ text: String, ifAllowed isAllowed: @MainActor @Sendable () -> Bool) async -> Bool {
+        let initialChangeCount = pasteboard.changeCount
+        let snapshot = PasteboardSnapshot.capture(from: pasteboard)
+        // The capture can take seconds. Check first so a held paste leaves the clipboard untouched,
+        // and never replace something copied during the capture.
+        guard await isAllowed(), pasteboard.changeCount == initialChangeCount else { return false }
+        let changeCountAfterWrite = placeTransient(text)
+        guard await isAllowed(), pasteboard.changeCount == changeCountAfterWrite, keystroke() else {
+            if pasteboard.changeCount == changeCountAfterWrite { snapshot.restore(to: pasteboard) }
+            return false
+        }
+        await restoreAfterPaste(snapshot, changeCount: changeCountAfterWrite)
+        return true
+    }
+
+    private func placeTransient(_ text: String) -> Int {
+        // Keep the borrowed clipboard off the user's other devices (Universal Clipboard).
+        pasteboard.prepareForNewContents(with: .currentHostOnly)
+        let item = NSPasteboardItem()
+        item.setString(text, forType: .string)
+        item.setData(Data(), forType: Self.transientType)
+        pasteboard.writeObjects([item])
+        return pasteboard.changeCount
+    }
+
+    private func restoreAfterPaste(_ snapshot: PasteboardSnapshot, changeCount: Int) async {
         // Restoring is only safe after the target app has read the pasteboard for the paste;
         // restoring earlier would make it paste the previous clipboard instead of `text`.
         // The Cmd+V was already posted, so this wait must survive cancellation: restoring early
@@ -107,10 +135,9 @@ public final class PasteInserter: TextInserter, @unchecked Sendable {
         let delay = UInt64(max(0, pasteDelay) * 1_000_000_000)
         await Task.detached { try? await Task.sleep(nanoseconds: delay) }.value
 
-        if pasteboard.changeCount == changeCountAfterWrite {
+        if pasteboard.changeCount == changeCount {
             snapshot.restore(to: pasteboard)
         }
-        return .pasted
     }
 
     private func leaveOnClipboard(_ text: String, reason: String) -> InsertOutcome {

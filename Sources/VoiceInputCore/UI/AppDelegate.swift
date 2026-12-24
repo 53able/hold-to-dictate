@@ -24,6 +24,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var minutesOverlay = MinutesOverlay()
     private var minutesTimer: Timer?
     private let minutesDialogs = MinutesRecoveryDialogs()
+    private var lastMinutesDeliveryProblem: String?
     private var lastMinutesStopReason: MinutesCoordinator.StopReason?
     private var cleanupMode: CleanupMode
     /// The model chosen in the menu; `transcriber` is the one loaded (or loading) for it.
@@ -89,6 +90,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             actions: makeMenuActions(),
             installedVersion: UpdateStatus.installedVersion(info: Bundle.main.infoDictionary ?? [:])
         )
+        minutes.allowsDelivery = { [weak self] in self?.pipeline.state == .idle }
         minutes.onChange = { [weak self] _ in self?.refreshMinutes() }
         minutesOverlay.onResponse = { [weak self] response, warning in
             self?.minutes.respond(response, to: warning)
@@ -414,10 +416,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             showNotice(reason)
             return
         }
+        // The dialog below takes focus, so capture the editor first.
+        let destination = MinutesDestination.captureFrontmost()
+        var showedDialog = false
         guard minutesDialogs.confirmScreenLockNotice(present: { alert in
+            showedDialog = true
             NSApp.activate()
             return alert.runModal()
-        }) else { return }
+        }) else {
+            if showedDialog { destination?.reactivateOwner() }
+            return
+        }
         // Other input or protection can change while the modal event loop is running.
         if let reason = minutesUnavailableReason ?? microphoneBlocker() {
             showNotice(reason)
@@ -426,8 +435,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         do {
             // The selected adapter exposes timed or streaming recognition.
             // The whole-clip dictionary wrapper only exposes Transcriber.
-            try minutes.start(mode: minutesMode, transcriber: transcriber,
+            try minutes.start(destination: destination, mode: minutesMode, transcriber: transcriber,
                               language: "ja")
+            if showedDialog { destination?.reactivateOwner() }
+            if destination == nil {
+                showNotice(permissions.status(.accessibility) == .granted
+                    ? "入力欄を特定できないため自動入力しません。文章は「アプリ内議事録を確認…」からコピーできます"
+                    : "アクセシビリティが未許可のため自動入力しません。文章は「アプリ内議事録を確認…」からコピーできます")
+            }
         } catch {
             showNotice((error as? LocalizedError)?.errorDescription ?? "議事録を開始できませんでした")
         }
@@ -437,6 +452,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let snapshot = minutes.snapshot
         if !snapshot.allowsRecording { return "Macがスリープから復帰してから開始してください" }
         if snapshot.isFinishing { return "議事録を終了しています…" }
+        if snapshot.undeliveredCount > 0, let name = snapshot.destinationName {
+            return "\(name)の入力欄に戻ると残り\(snapshot.undeliveredCount)件を入力します。入力されない場合はコピーし、議事録を破棄してください"
+        }
+        if snapshot.hasRecovery, let problem = minutesDeliveryProblem(for: snapshot) { return problem }
         if snapshot.hasRecovery { return "開始前に前回の議事録を確認し、必要な内容を保存してから破棄してください" }
         if settings.minutesOverlay && !minutesJudge.isAvailable {
             return "端末内AIを利用できません。議事録設定でオーバーレイをオフにすると無音設定で開始できます"
@@ -445,11 +464,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return nil
     }
 
+    private func minutesDeliveryProblem(for snapshot: MinutesCoordinator.Snapshot) -> String? {
+        if snapshot.abandonedCount > 0 {
+            return "自動入力が終了し、\(snapshot.abandonedCount)件が未入力です。「アプリ内議事録を確認…」からコピーできます"
+        }
+        if snapshot.hasUnverifiedDelivery {
+            return "エディタへの反映を確認できない文があります。「アプリ内議事録を確認…」で照合してください"
+        }
+        return nil
+    }
+
     private func refreshMinutes() {
         guard menuBar != nil else { return }
         let snapshot = minutes.snapshot
         if !snapshot.allowsRecording { minutesDialogs.invalidate() }
         if snapshot.isRecording { lastMinutesStopReason = nil }
+        var stopNotice: String?
         if snapshot.allowsRecording, !snapshot.isFinishing,
            let reason = snapshot.stopReason, reason != lastMinutesStopReason {
             lastMinutesStopReason = reason
@@ -464,26 +494,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case .recognition: message = "認識を続けられなかったため議事録を停止しました"
             }
             if snapshot.stopFailure == .captureFailed {
-                showNotice("マイクの入力が途絶えたため議事録を停止しました。収録済みの内容は回収できます")
+                stopNotice = "マイクの入力が途絶えたため議事録を停止しました。収録済みの内容は回収できます"
             } else if snapshot.stopFailure != nil, reason == .manual || reason == .inactivity || reason == .duration {
-                showNotice(message + "。最後まで音声を認識できませんでした。未認識の音声は回収できます")
+                stopNotice = message + "。最後まで音声を認識できませんでした。未認識の音声は回収できます"
             } else if snapshot.judgmentFailed {
-                showNotice(message + "。文章の確定に失敗しました。下書きを回収できます")
+                stopNotice = message + "。文章の確定に失敗しました。下書きを回収できます"
+            } else if snapshot.draft != nil {
+                stopNotice = message + "。確定しなかった下書きは自動入力していません。「アプリ内議事録を確認…」から回収できます"
+            } else if snapshot.undeliveredCount > 0 {
+                stopNotice = message + "。残り\(snapshot.undeliveredCount)件は元の入力欄にいる間に入力します"
             } else {
-                showNotice(message)
+                stopNotice = message
             }
         }
+        // Delivery can also fail after the stop notice, while held text waits for the editor.
+        let problem = minutesDeliveryProblem(for: snapshot)
+        let newProblem = snapshot.allowsRecording && !snapshot.isRecording && !snapshot.isFinishing
+            && problem != lastMinutesDeliveryProblem ? problem : nil
+        if snapshot.allowsRecording, !snapshot.isRecording, !snapshot.isFinishing {
+            lastMinutesDeliveryProblem = problem
+        } else if snapshot.isRecording {
+            lastMinutesDeliveryProblem = nil
+        }
+        let notice = [stopNotice, newProblem].compactMap { $0 }.joined(separator: "。")
+        if !notice.isEmpty { showNotice(notice) }
         let elapsed = snapshot.startedAt.map { startedAt in
             let seconds = max(0, Int(startedAt.duration(to: .now).components.seconds))
             return String(format: "%02d:%02d", seconds / 60, seconds % 60)
         }
         let notes = [
             snapshot.activityMonitoringDegraded ? "発話検出を利用できないため、5分間の無発話による自動停止は無効です" : nil,
-            snapshot.hasUnrecognizedAudio ? "未認識の音声があります。停止後に回収できます" : nil
+            snapshot.hasUnrecognizedAudio ? "未認識の音声があります。停止後に回収できます" : nil,
+            minutesDeliveryProblem(for: snapshot)
         ].compactMap { $0 }
         let activityNote = notes.isEmpty ? nil : notes.joined(separator: "・")
         let recovery = minutesRecoveryDisplay(for: snapshot)
+        let delivery: String
+        if snapshot.undeliveredCount > 0 {
+            delivery = "入力待ち \(snapshot.undeliveredCount)件"
+        } else if let name = snapshot.destinationName {
+            delivery = "→ \(name)" + (snapshot.hasUnverifiedDelivery ? "（反映未確認）" : "")
+        } else {
+            delivery = "自動入力なし"
+        }
         menuBar.renderMinutes(recording: snapshot.isRecording, elapsed: snapshot.isRecording ? elapsed : nil,
+                              delivery: snapshot.isRecording || snapshot.undeliveredCount > 0 ? delivery : nil,
                               reason: snapshot.isRecording ? activityNote : minutesUnavailableReason,
                               recovery: recovery?.isVisible == true ? recovery : nil, settings: settings)
 
@@ -498,7 +553,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 result = "録音中"
             }
-            let label = [result, snapshot.destinationName, elapsed].compactMap { $0 }.joined(separator: "  •  ")
+            let label = [result, delivery, elapsed].compactMap { $0 }.joined(separator: "  •  ")
             minutesOverlay.render(status: label, draft: snapshot.draft, activityNote: activityNote,
                                   warning: snapshot.warning,
                                   showPreview: settings.minutesOverlay)
@@ -601,7 +656,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 showNotice("確定文が更新されました。議事録を開き直してください")
                 return
             }
-            copyMinutesText(confirmed, label: "確定文", interaction: interaction)
+            if copyMinutesText(confirmed, label: "確定文", interaction: interaction) {
+                minutes.confirmedMinutesCopied(confirmed)
+            }
         case .copyDraft:
             guard let draft, minutes.recovery()?.draft == draft else { return }
             copyMinutesText(draft, label: "下書き", interaction: interaction)
@@ -618,16 +675,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         minutesProtection.state.allowsRecording && minutesDialogs.isCurrent(interaction)
     }
 
-    private func copyMinutesText(_ text: String, label: String, interaction: UUID) {
+    @discardableResult
+    private func copyMinutesText(_ text: String, label: String, interaction: UUID) -> Bool {
         let item = NSPasteboardItem()
-        guard item.setString(text, forType: .string), minutesRecoveryAuthorized(interaction) else { return }
+        guard item.setString(text, forType: .string), minutesRecoveryAuthorized(interaction) else { return false }
         let board = NSPasteboard.general
         board.clearContents()
-        if board.writeObjects([item]) {
-            showNotice("\(label)をコピーしました")
-        } else {
-            showNotice("\(label)をコピーできませんでした。議事録から再試行できます")
-        }
+        let copied = board.writeObjects([item])
+        showNotice(copied ? "\(label)をコピーしました" : "\(label)をコピーできませんでした。議事録から再試行できます")
+        return copied
     }
 
     private func saveMinutesAudio(_ interaction: UUID) {
