@@ -3,7 +3,7 @@ import DictationCore
 import WhisperKit
 
 /// On-device speech-to-text backed by WhisperKit.
-public final class WhisperKitTranscriber: Transcriber, @unchecked Sendable {
+public final class WhisperKitTranscriber: MinutesTimedTranscriber, @unchecked Sendable {
     /// Clips shorter than this are returned as "" without invoking the model.
     static let minimumDuration: TimeInterval = 0.3
 
@@ -22,9 +22,78 @@ public final class WhisperKitTranscriber: Transcriber, @unchecked Sendable {
         guard clip.duration >= Self.minimumDuration else { return "" }
         // Whisper hallucinates fluent Japanese ("ご視聴ありがとうございました") on silence.
         guard !SpeechGate.isSilent(clip.samples) else { return "" }
-        let segments = try await engine.transcribe(clip.samples, language: language ?? "ja")
-        let text = Self.postProcess(segments: segments)
+        let segments = try await engine.transcribe(clip.samples, language: language ?? "ja", timed: false)
+        let text = Self.postProcess(segments: segments.map(\.text))
         return Self.isKnownHallucination(text) ? "" : text
+    }
+
+    public func transcribeTimed(_ clip: AudioClip, language: String?) async throws -> [MinutesConfirmation.Piece] {
+        try await transcribeAligned(clip, language: language).pieces
+    }
+
+    func transcribeAligned(_ clip: AudioClip, language: String?) async throws -> MinutesTimedResult {
+        guard clip.sampleRate == 16_000 else { throw TimingFailure.invalidAlignment }
+        guard clip.duration >= Self.minimumDuration, !SpeechGate.isSilent(clip.samples) else {
+            return MinutesTimedResult(pieces: [])
+        }
+        let segments = try await engine.transcribe(clip.samples, language: language ?? "ja", timed: true)
+        let text = Self.postProcess(segments: segments.map(\.text))
+        guard !Self.isKnownHallucination(text) else { return MinutesTimedResult(pieces: []) }
+        return try Self.alignedResult(from: segments, sampleCount: clip.samples.count)
+    }
+
+    enum TimingFailure: Error {
+        case invalidAlignment
+        case inferenceTimedOut
+    }
+
+    /// Preserve whole segments for confirmation and word intervals for recovery.
+    /// Concatenated aligned words must cover the same text.
+    static func alignedResult(from segments: [TranscriptionSegment], sampleCount: Int) throws -> MinutesTimedResult {
+        var pieces: [MinutesConfirmation.Piece] = []
+        var alignedSpeech: [Range<Int>] = []
+        var previousEnd = 0
+        for segment in segments {
+            let text = stripSpecialTokens(segment.text).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            guard let words = segment.words, !words.isEmpty,
+                  text.filter({ !$0.isWhitespace }) ==
+                    stripSpecialTokens(words.map(\.word).joined()).filter({ !$0.isWhitespace }) else {
+                throw TimingFailure.invalidAlignment
+            }
+
+            var start: Int?
+            for word in words {
+                let lower = try sampleIndex(word.start, limit: sampleCount)
+                let upper = try sampleIndex(word.end, limit: sampleCount)
+                guard lower >= previousEnd, upper >= lower else { throw TimingFailure.invalidAlignment }
+                if lower == upper {
+                    let content = stripSpecialTokens(word.word)
+                    guard content.allSatisfy({ $0.isPunctuation || $0.isWhitespace }) else {
+                        throw TimingFailure.invalidAlignment
+                    }
+                    continue
+                }
+                if start == nil { start = lower }
+                previousEnd = upper
+                if let last = alignedSpeech.last, last.upperBound == lower {
+                    alignedSpeech[alignedSpeech.count - 1] = last.lowerBound..<upper
+                } else {
+                    alignedSpeech.append(lower..<upper)
+                }
+            }
+            guard let start else { throw TimingFailure.invalidAlignment }
+            pieces.append(.init(audioRange: start..<previousEnd, text: text))
+        }
+        return MinutesTimedResult(pieces: pieces, alignedSpeech: alignedSpeech)
+    }
+
+    private static func sampleIndex(_ seconds: Float, limit sampleCount: Int) throws -> Int {
+        let scaled = (Double(seconds) * 16_000).rounded()
+        guard scaled.isFinite, scaled >= 0, scaled <= Double(sampleCount), scaled < Double(Int.max) else {
+            throw TimingFailure.invalidAlignment
+        }
+        return Int(scaled)
     }
 
     // MARK: - Hallucination filter (pure, unit-testable)
@@ -82,31 +151,49 @@ public final class WhisperKitTranscriber: Transcriber, @unchecked Sendable {
             _ = try await loadedKit()
         }
 
-        func transcribe(_ samples: [Float], language: String) async throws -> [String] {
+        func transcribe(_ samples: [Float], language: String, timed: Bool) async throws -> [TranscriptionSegment] {
+            // Leave time for cooperative cancellation before the coordinator's
+            // 12-second stop. Timed minutes can retain this clip and continue.
+            let deadline = timed ? ContinuousClock.now.advanced(by: .seconds(8)) : nil
             let previous = inferenceTail
-            let job = Task { () throws -> [String] in
+            let job = Task { () throws -> [TranscriptionSegment] in
                 await previous?.value
                 try Task.checkCancellation()  // caller gave up while queued: skip the inference
-                return try await self.infer(samples, language: language)
+                return try await self.infer(samples, language: language, timed: timed)
             }
             inferenceTail = Task { _ = try? await job.value }
-            return try await withTaskCancellationHandler {
-                try await job.value
+            let watchdog = deadline.map { deadline in
+                Task {
+                    do {
+                        try await ContinuousClock().sleep(until: deadline)
+                        job.cancel()
+                    } catch { /* The inference finished first. */ }
+                }
+            }
+            defer { watchdog?.cancel() }
+            let result = await withTaskCancellationHandler {
+                await job.result
             } onCancel: {
                 job.cancel()
             }
+            if let deadline {
+                try Task.checkCancellation()
+                guard ContinuousClock.now < deadline else { throw TimingFailure.inferenceTimedOut }
+            }
+            return try result.get()
         }
 
-        private func infer(_ samples: [Float], language: String) async throws -> [String] {
+        private func infer(_ samples: [Float], language: String, timed: Bool) async throws -> [TranscriptionSegment] {
             let kit = try await loadedKit()
             let options = DecodingOptions(
                 task: .transcribe,
                 language: language,
                 skipSpecialTokens: true,
-                withoutTimestamps: true
+                withoutTimestamps: !timed,
+                wordTimestamps: timed
             )
             let results = try await kit.transcribe(audioArray: samples, decodeOptions: options)
-            return results.flatMap { $0.segments.map(\.text) }
+            return results.flatMap(\.segments)
         }
 
         private func loadedKit() async throws -> WhisperKit {

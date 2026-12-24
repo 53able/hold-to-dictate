@@ -1,5 +1,6 @@
 import DictationCore
 import AppKit
+import UniformTypeIdentifiers
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -13,6 +14,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pipeline: DictationPipeline!
     private var menuBar: MenuBarController!
     private let settings: AppSettings
+    private let minutesProtection = MinutesProtection(permitsSleepOnly: true)
+    private let minutesJudge = MinutesJudge()
+    private lazy var minutes = MinutesCoordinator(
+        protection: minutesProtection,
+        judge: { [minutesJudge] in try await minutesJudge.decide($0) },
+        judgmentPrewarming: minutesJudge.setPrewarming
+    )
+    private lazy var minutesOverlay = MinutesOverlay()
+    private var minutesTimer: Timer?
+    private let minutesDialogs = MinutesRecoveryDialogs()
+    private var lastMinutesStopReason: MinutesCoordinator.StopReason?
     private var cleanupMode: CleanupMode
     /// The model chosen in the menu; `transcriber` is the one loaded (or loading) for it.
     private var speechModel: SpeechModel
@@ -77,6 +89,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             actions: makeMenuActions(),
             installedVersion: UpdateStatus.installedVersion(info: Bundle.main.infoDictionary ?? [:])
         )
+        minutes.onChange = { [weak self] _ in self?.refreshMinutes() }
+        minutesOverlay.onResponse = { [weak self] response, warning in
+            self?.minutes.respond(response, to: warning)
+        }
+        refreshMinutes()
         renderVersions()
         refreshAll()
         startPermissionPolling()
@@ -118,7 +135,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        minutesTimer?.invalidate()
         hotkey.stop()
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let snapshot = minutes.snapshot
+        guard snapshot.isRecording || snapshot.isFinishing || snapshot.hasRetainedContent else { return .terminateNow }
+        let alert = NSAlert()
+        alert.messageText = "アプリを終了しますか？"
+        alert.informativeText = snapshot.isRecording || snapshot.isFinishing
+            ? "議事録の録音・処理を終了します。アプリ内の確定文、下書き、未認識音声は失われます。"
+            : "アプリ内に残っている確定文、下書き、未認識音声は失われます。"
+        alert.addButton(withTitle: "戻る")
+        alert.addButton(withTitle: "終了する")
+        return alert.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
     }
 
     private func makeMenuActions() -> MenuBarController.Actions {
@@ -134,7 +165,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             checkForUpdates: updateSource == nil ? nil : { [weak self] in self?.checkForUpdates(.manual) },
             installUpdate: { [weak self] in self?.installUpdate() },
             quit: { NSApplication.shared.terminate(nil) },
-            menuWillOpen: { [weak self] in self?.menuWillOpen() }
+            menuWillOpen: { [weak self] in self?.menuWillOpen() },
+            toggleMinutes: { [weak self] in self?.toggleMinutesFromMenu() },
+            toggleMinutesOverlay: { [weak self] in self?.toggleMinutesOverlay() },
+            setMinutesSilence: { [weak self] in self?.setMinutesSilence($0) },
+            setMinutesShortcut: { [weak self] in self?.setMinutesShortcut($0) },
+            recoverMinutes: { [weak self] in self?.recoverMinutes() }
         )
     }
 
@@ -171,8 +207,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func installUpdate() {
         guard let updateSource, let candidate = updateCandidate, !installingUpdate, !updateStatus.isChecking else { return }
-        guard pipeline.state == .idle else {
+        guard pipeline.state == .idle, !minutes.snapshot.isRecording, !minutes.snapshot.isFinishing else {
             showNotice("音声入力の処理が完了してから更新してください")
+            return
+        }
+        guard !minutes.snapshot.hasRetainedContent else {
+            showNotice("議事録の回収を終えてから更新してください")
             return
         }
         installingUpdate = true
@@ -211,6 +251,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let manifestFile = download.appendingPathExtension("manifest")
                 try candidate.envelope.write(to: manifestFile, options: .atomic)
                 defer { try? FileManager.default.removeItem(at: manifestFile) }
+                guard !minutes.snapshot.hasRetainedContent else {
+                    showNotice("議事録の回収を終えてから更新してください")
+                    return
+                }
                 let helper = Process()
                 helper.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/HoldToDictateUpdate")
                 helper.arguments = [String(ProcessInfo.processInfo.processIdentifier), manifestFile.path, download.path]
@@ -257,6 +301,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             incrementalEnabled: pipeline.incrementalEnabled,
             dockVisible: settings.dockVisible
         )
+        refreshMinutes()
     }
 
     // MARK: - Hotkey
@@ -310,6 +355,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Reason recording cannot start, or nil: model not ready, or microphone permission missing.
     /// Requests the mic permission on first use.
     private func recordingBlocker() -> String? {
+        if minutes.snapshot.isRecording || minutes.snapshot.isFinishing {
+            return "議事録が停止するまで音声入力を開始できません"
+        }
+        return microphoneBlocker()
+    }
+
+    private func microphoneBlocker() -> String? {
         if installingUpdate { return "アップデートが完了するまでお待ちください" }
         if let modelError = status.modelError {
             loadModel()  // retry; the next press succeeds if it works this time
@@ -342,6 +394,263 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dictionary.reload()  // picks up hand edits of the dictionary file
         refreshAll()
         tryStartHotkey()
+    }
+
+    private var minutesMode: MinutesConfirmation.Mode {
+        settings.minutesConfirmationMode
+    }
+
+    private func toggleMinutesFromMenu() {
+        let snapshot = minutes.snapshot
+        if snapshot.isRecording {
+            minutes.stop()
+            return
+        }
+        if let reason = minutesUnavailableReason {
+            showNotice(reason)
+            return
+        }
+        if let reason = microphoneBlocker() {
+            showNotice(reason)
+            return
+        }
+        guard minutesDialogs.confirmScreenLockNotice(present: { alert in
+            NSApp.activate()
+            return alert.runModal()
+        }) else { return }
+        // Other input or protection can change while the modal event loop is running.
+        if let reason = minutesUnavailableReason ?? microphoneBlocker() {
+            showNotice(reason)
+            return
+        }
+        do {
+            // The selected adapter exposes timed or streaming recognition.
+            // The whole-clip dictionary wrapper only exposes Transcriber.
+            try minutes.start(mode: minutesMode, transcriber: transcriber,
+                              language: "ja")
+        } catch {
+            showNotice((error as? LocalizedError)?.errorDescription ?? "議事録を開始できませんでした")
+        }
+    }
+
+    private var minutesUnavailableReason: String? {
+        let snapshot = minutes.snapshot
+        if !snapshot.allowsRecording { return "Macがスリープから復帰してから開始してください" }
+        if snapshot.isFinishing { return "議事録を終了しています…" }
+        if snapshot.hasRecovery { return "開始前に前回の議事録を確認し、必要な内容を保存してから破棄してください" }
+        if settings.minutesOverlay && !minutesJudge.isAvailable {
+            return "端末内AIを利用できません。議事録設定でオーバーレイをオフにすると無音設定で開始できます"
+        }
+        if pipeline.state != .idle { return "音声入力が完了してから開始してください" }
+        return nil
+    }
+
+    private func refreshMinutes() {
+        guard menuBar != nil else { return }
+        let snapshot = minutes.snapshot
+        if !snapshot.allowsRecording { minutesDialogs.invalidate() }
+        if snapshot.isRecording { lastMinutesStopReason = nil }
+        if snapshot.allowsRecording, let reason = snapshot.stopReason, reason != lastMinutesStopReason {
+            lastMinutesStopReason = reason
+            let message: String
+            switch reason {
+            case .manual: message = "議事録を停止しました"
+            case .inactivity: message = "発話がなかったため議事録を停止しました"
+            case .duration: message = "継続確認に応答がなかったため議事録を停止しました"
+            case .protection: message = "画面ロックまたはスリープにより議事録を停止しました"
+            case .capacity: message = "処理待ちの上限に達したため議事録を停止しました"
+            case .recoveryCapacity: message = "未認識音声の保存上限に達したため議事録を停止しました。停止後に音声を回収できます"
+            case .recognition: message = "認識を続けられなかったため議事録を停止しました"
+            }
+            showNotice(message)
+        }
+        let elapsed = snapshot.startedAt.map { startedAt in
+            let seconds = max(0, Int(startedAt.duration(to: .now).components.seconds))
+            return String(format: "%02d:%02d", seconds / 60, seconds % 60)
+        }
+        let notes = [
+            snapshot.activityMonitoringDegraded ? "発話検出を利用できないため、5分間の無発話による自動停止は無効です" : nil,
+            snapshot.hasUnrecognizedAudio ? "未認識の音声があります。停止後に回収できます" : nil
+        ].compactMap { $0 }
+        let activityNote = notes.isEmpty ? nil : notes.joined(separator: "・")
+        let recovery = minutesRecoveryDisplay(for: snapshot)
+        menuBar.renderMinutes(recording: snapshot.isRecording, elapsed: snapshot.isRecording ? elapsed : nil,
+                              reason: snapshot.isRecording ? activityNote : minutesUnavailableReason,
+                              recovery: recovery?.isVisible == true ? recovery : nil, settings: settings)
+
+        if snapshot.allowsRecording, snapshot.isRecording {
+            let result: String
+            if snapshot.judgmentFailed {
+                result = "文章の確定に失敗"
+            } else if snapshot.draft != nil {
+                result = "続き待ち・確定 \(snapshot.pendingCount)件"
+            } else if snapshot.pendingCount > 0 {
+                result = "記録済み \(snapshot.pendingCount)件"
+            } else {
+                result = "録音中"
+            }
+            let label = [result, snapshot.destinationName, elapsed].compactMap { $0 }.joined(separator: "  •  ")
+            minutesOverlay.render(status: label, draft: snapshot.draft, activityNote: activityNote,
+                                  warning: snapshot.warning,
+                                  showPreview: settings.minutesOverlay)
+        } else {
+            minutesOverlay.hide()
+        }
+
+        if snapshot.isRecording, minutesTimer == nil {
+            let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refreshMinutes() }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            minutesTimer = timer
+        } else if !snapshot.isRecording {
+            minutesTimer?.invalidate()
+            minutesTimer = nil
+        }
+
+        hotkey.minutesShortcut = settings.minutesShortcut
+        hotkey.onMinutesToggle = (snapshot.allowsRecording || snapshot.isRecording) ? { [weak self] in
+            guard let self else { return }
+            self.toggleMinutesFromMenu()
+        } : nil
+    }
+
+    private func toggleMinutesOverlay() {
+        if !settings.minutesOverlay && !minutesJudge.isAvailable {
+            showNotice("文脈判定には端末内AIが必要です。オーバーレイはオフのままです")
+            return
+        }
+        settings.minutesOverlay.toggle()
+        minutes.setMode(minutesMode)
+        refreshMinutes()
+    }
+
+    private func setMinutesSilence(_ settingsValue: MinutesSilenceSettings) {
+        guard !settings.minutesOverlay else { return }
+        settings.minutesSilence = settingsValue
+        minutes.setMode(minutesMode)
+        refreshMinutes()
+    }
+
+    private func setMinutesShortcut(_ shortcut: MinutesShortcut) {
+        settings.minutesShortcut = shortcut
+        refreshMinutes()
+    }
+
+    private func minutesRecoveryDisplay(for snapshot: MinutesCoordinator.Snapshot) -> MinutesRecoveryDisplay? {
+        guard snapshot.allowsRecording else { return nil }
+        let recovery = snapshot.hasRecovery && !snapshot.isRecording && !snapshot.isFinishing
+            ? minutes.recovery() : nil
+        return MinutesRecoveryDisplay(confirmedCount: snapshot.pendingCount, hasDraft: snapshot.draft != nil,
+                                      hasAudio: snapshot.hasUnrecognizedAudio || recovery?.audio.isEmpty == false,
+                                      audioCount: recovery?.audio.count, canRecover: recovery != nil,
+                                      canRetry: minutes.canRetryJudgment)
+    }
+
+    private func recoverMinutes() {
+        let snapshot = minutes.snapshot
+        guard let display = minutesRecoveryDisplay(for: snapshot), display.isVisible,
+              let interaction = minutesDialogs.begin() else { return }
+        defer { minutesDialogs.end(interaction) }
+
+        let confirmed = minutes.confirmedMinutes
+        let draft = snapshot.draft
+        let alert = NSAlert()
+        alert.messageText = "アプリ内議事録"
+        alert.informativeText = display.summary
+        if snapshot.judgmentFailed {
+            alert.informativeText += "\n文脈判定に失敗しました。下書きは保持されています。"
+            if snapshot.isRecording && !display.canRetry {
+                alert.informativeText += "\nAIの応答が終了してから、議事録を開き直すと再判定できます。"
+            }
+        } else if !display.canRecover && (display.hasDraft || display.hasAudio) {
+            alert.informativeText += "\n下書きと未認識音声は停止後に回収できます。"
+        }
+        let transcriptView: NSTextView?
+        if let confirmed {
+            let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 380, height: 160))
+            scroll.hasVerticalScroller = true
+            let text = NSTextView(frame: scroll.bounds)
+            text.string = confirmed
+            text.isEditable = false
+            text.isSelectable = false
+            scroll.documentView = text
+            alert.accessoryView = scroll
+            transcriptView = text
+        } else {
+            transcriptView = nil
+        }
+        alert.addButton(withTitle: "戻る")
+        for action in display.actions { alert.addButton(withTitle: action.title) }
+        guard let response = minutesDialogs.run(alert.window, for: interaction, clear: {
+            transcriptView?.string = ""
+        }, present: alert.runModal),
+              let action = display.action(for: response), minutesRecoveryAuthorized(interaction) else { return }
+        switch action {
+        case .copyConfirmed:
+            guard let confirmed, display.canCopyConfirmed(confirmed, current: minutes.confirmedMinutes) else {
+                showNotice("確定文が更新されました。議事録を開き直してください")
+                return
+            }
+            copyMinutesText(confirmed, label: "確定文", interaction: interaction)
+        case .copyDraft:
+            guard let draft, minutes.claimRecovery()?.draft == draft else { return }
+            copyMinutesText(draft, label: "下書き", interaction: interaction)
+        case .saveAudio:
+            saveMinutesAudio(interaction)
+        case .retryJudgment:
+            minutes.retryJudgment()
+        case .discard:
+            confirmDiscardMinutes(interaction)
+        }
+    }
+
+    private func minutesRecoveryAuthorized(_ interaction: UUID) -> Bool {
+        minutesProtection.state.allowsRecording && minutesDialogs.isCurrent(interaction)
+    }
+
+    private func copyMinutesText(_ text: String, label: String, interaction: UUID) {
+        let item = NSPasteboardItem()
+        guard item.setString(text, forType: .string), minutesRecoveryAuthorized(interaction) else { return }
+        let board = NSPasteboard.general
+        board.clearContents()
+        if board.writeObjects([item]) {
+            showNotice("\(label)をコピーしました")
+        } else {
+            showNotice("\(label)をコピーできませんでした。議事録から再試行できます")
+        }
+    }
+
+    private func saveMinutesAudio(_ interaction: UUID) {
+        guard minutesRecoveryAuthorized(interaction) else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.wav]
+        panel.nameFieldStringValue = "議事録の未認識音声.wav"
+        guard minutesDialogs.run(panel, for: interaction, present: panel.runModal) == .OK,
+              minutesRecoveryAuthorized(interaction), let url = panel.url,
+              let recovery = minutes.claimRecovery(), !recovery.audio.isEmpty else { return }
+        do {
+            try MinutesAudioExport.write(recovery.audio.map(\.clip), to: url) {
+                self.minutesRecoveryAuthorized(interaction)
+            }
+            showNotice("未認識の音声を保存しました")
+        } catch {
+            guard minutesRecoveryAuthorized(interaction) else { return }
+            showNotice("音声を保存できませんでした。回収画面から再試行できます")
+        }
+    }
+
+    private func confirmDiscardMinutes(_ interaction: UUID) {
+        guard minutesRecoveryAuthorized(interaction) else { return }
+        let alert = NSAlert()
+        alert.messageText = "アプリ内の議事録を破棄しますか？"
+        alert.informativeText = "アプリ内に残っている確定文、下書き、未認識音声が失われます。"
+        alert.addButton(withTitle: "戻る")
+        alert.addButton(withTitle: "破棄")
+        if minutesDialogs.run(alert.window, for: interaction, present: alert.runModal) == .alertSecondButtonReturn,
+           minutesRecoveryAuthorized(interaction) {
+            _ = minutes.discardRecovery()
+        }
     }
 
     private func permissionClicked(_ kind: PermissionKind) {
