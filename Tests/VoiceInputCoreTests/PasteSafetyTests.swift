@@ -1,6 +1,6 @@
 import AppKit
 import XCTest
-import VoiceInputCore
+@testable import VoiceInputCore
 
 final class PasteSafetyTests: XCTestCase {
     func testSecureInputLeavesTranscriptForManualPaste() async {
@@ -90,6 +90,51 @@ final class PasteSafetyTests: XCTestCase {
         XCTAssertEqual(outcome, .pasted)
         XCTAssertEqual(keypresses.texts, ["transcript"])
         XCTAssertEqual(board.string(forType: .string), "newer clipboard")
+    }
+
+    @MainActor
+    func testConditionalPasteLeavesClipboardUntouchedWhenFocusIsElsewhere() async {
+        let board = privateClipboard()
+        defer { board.releaseGlobally() }
+        let initialChangeCount = board.changeCount
+        let keypresses = KeystrokeSpy(board.name)
+        let inserter = PasteInserter(pasteboard: board, keystroke: { keypresses.capture() }, pasteDelay: 0)
+
+        let sent = await inserter.paste("minutes", ifAllowed: { false })
+
+        XCTAssertFalse(sent)
+        XCTAssertEqual(keypresses.texts, [])
+        XCTAssertEqual(board.changeCount, initialChangeCount)
+    }
+
+    @MainActor
+    func testConditionalPasteRestoresClipboardWhenFocusLeavesJustBeforeSending() async {
+        let board = privateClipboard()
+        defer { board.releaseGlobally() }
+        let keypresses = KeystrokeSpy(board.name)
+        let inserter = PasteInserter(pasteboard: board, keystroke: { keypresses.capture() }, pasteDelay: 0)
+        var checks = 0
+
+        let sent = await inserter.paste("minutes", ifAllowed: { checks += 1; return checks == 1 })
+
+        XCTAssertFalse(sent)
+        XCTAssertEqual(checks, 2)
+        XCTAssertEqual(keypresses.texts, [])
+        XCTAssertEqual(board.string(forType: .string), "previous")
+    }
+
+    @MainActor
+    func testConditionalPasteSendsOnceAndRestoresClipboard() async {
+        let board = privateClipboard()
+        defer { board.releaseGlobally() }
+        let keypresses = KeystrokeSpy(board.name)
+        let inserter = PasteInserter(pasteboard: board, keystroke: { keypresses.capture() }, pasteDelay: 0)
+
+        let sent = await inserter.paste("minutes", ifAllowed: { true })
+
+        XCTAssertTrue(sent)
+        XCTAssertEqual(keypresses.texts, ["minutes"])
+        XCTAssertEqual(board.string(forType: .string), "previous")
     }
 
     private func privateClipboard() -> NSPasteboard {
