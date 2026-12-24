@@ -12,7 +12,7 @@ final class MinutesAudioAssemblerTests: XCTestCase {
         if case .waiting = assembler.next(final: false) {} else { XCTFail("Cut inside speech") }
 
         assembler.append(window(2_400, samples: [Float](repeating: 0, count: 4_800)))
-        guard case let .utterance(clip, speech) = assembler.next(final: false) else {
+        guard case let .utterance(clip, speech, _) = assembler.next(final: false) else {
             return XCTFail("Missing utterance")
         }
         XCTAssertEqual(clip.audioRange, 0..<7_200)
@@ -26,7 +26,7 @@ final class MinutesAudioAssemblerTests: XCTestCase {
         let voice = [Float](repeating: 0.05, count: 12 * 16_000)
         let ambience = [Float](repeating: 0.007, count: 4_800)
         assembler.append(window(0, samples: voice + ambience))
-        guard case let .utterance(clip, speech) = assembler.next(final: false) else {
+        guard case let .utterance(clip, speech, _) = assembler.next(final: false) else {
             return XCTFail("Expected a recognition boundary before the capacity limit")
         }
         XCTAssertEqual(speech, 0..<voice.count)
@@ -58,7 +58,7 @@ final class MinutesAudioAssemblerTests: XCTestCase {
 
         let second = continuedVoice + shortPause
         assembler.append(window(first.count, samples: second))
-        guard case let .utterance(clip, speech) = assembler.next(final: false) else {
+        guard case let .utterance(clip, speech, _) = assembler.next(final: false) else {
             return XCTFail("Expected shorter recognition pause near the capacity limit")
         }
         XCTAssertEqual(clip.clip.samples, first + second)
@@ -66,7 +66,7 @@ final class MinutesAudioAssemblerTests: XCTestCase {
 
         let tail = continuedVoice + [Float](repeating: 0, count: 4_800)
         assembler.append(window(clip.audioRange.upperBound, samples: tail))
-        guard case let .utterance(nextClip, _) = assembler.next(final: true) else {
+        guard case let .utterance(nextClip, _, _) = assembler.next(final: true) else {
             return XCTFail("Expected continuation after the boundary")
         }
         XCTAssertEqual(nextClip.audioRange.lowerBound, clip.audioRange.upperBound)
@@ -89,14 +89,14 @@ final class MinutesAudioAssemblerTests: XCTestCase {
             }
 
             assembler.append(window(limit - 1, samples: Array(samples.suffix(1))))
-            guard case let .utterance(first, firstSpeech) = assembler.next(final: false) else {
+            guard case let .utterance(first, firstSpeech, _) = assembler.next(final: false) else {
                 return XCTFail("Expected a boundary at the earlier quiet interval")
             }
             let split = expectedStart + pause
             XCTAssertEqual(firstSpeech, 0..<expectedStart)
             XCTAssertEqual(first.audioRange, 0..<split)
             XCTAssertEqual(first.clip.samples, Array(samples[..<split]))
-            guard case let .utterance(second, _) = assembler.next(final: true) else {
+            guard case let .utterance(second, _, _) = assembler.next(final: true) else {
                 return XCTFail("Expected the original tail after the boundary")
             }
             XCTAssertEqual(second.audioRange, split..<limit)

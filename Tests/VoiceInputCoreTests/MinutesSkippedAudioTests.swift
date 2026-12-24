@@ -73,7 +73,7 @@ final class MinutesSkippedAudioTests: XCTestCase {
         XCTAssertEqual(coordinator.recovery()?.audio.map(\.audioRange), recovery.audio.map(\.audioRange))
     }
 
-    func testTrustedNonSpeechIsExcludedFromSkippedAudioRecovery() throws {
+    func testClassifiedNonSpeechRetainsOriginalEnergeticPulse() throws {
         let activity = QuietActivity()
         let (coordinator, capture) = try start(activity: activity)
         // Establish continuous quiet evidence before injecting an energetic
@@ -86,7 +86,12 @@ final class MinutesSkippedAudioTests: XCTestCase {
         coordinator.stop()
         for _ in 0..<6 { coordinator.update() }
         XCTAssertFalse(coordinator.snapshot.isFinishing)
-        XCTAssertNil(coordinator.recovery())
+        let recovered = try XCTUnwrap(coordinator.recovery()?.audio)
+        let expected = pulse(count: 960)
+        let range = 48_000..<48_960
+        let window = try XCTUnwrap(recovered.first { $0.audioRange.contains(range.lowerBound) })
+        let offset = range.lowerBound - window.audioRange.lowerBound
+        XCTAssertEqual(Array(window.clip.samples[offset..<(offset + expected.count)]), expected)
     }
 
     private func start(activity: QuietActivity? = nil) throws -> (MinutesCoordinator, TestCapture) {

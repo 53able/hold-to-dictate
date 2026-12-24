@@ -14,11 +14,14 @@ struct MinutesVoiceActivityUpdate: Sendable, Equatable {
     let state: State
     /// Stricter than the threshold used for the inactivity timer.
     let confidentlyNonSpeech: Bool
+    let allowsAmbientCorroboration: Bool
 
-    init(audioRange: Range<Int>, state: State, confidentlyNonSpeech: Bool = false) {
+    init(audioRange: Range<Int>, state: State, confidentlyNonSpeech: Bool = false,
+         allowsAmbientCorroboration: Bool? = nil) {
         self.audioRange = audioRange
         self.state = state
         self.confidentlyNonSpeech = confidentlyNonSpeech
+        self.allowsAmbientCorroboration = allowsAmbientCorroboration ?? confidentlyNonSpeech
     }
 }
 
@@ -104,8 +107,12 @@ final class SoundAnalysisMinutesVoiceActivity: MinutesVoiceActivity {
             let (state, confidentlyNonSpeech) = Self.classify(
                 confidence: confidence, typingConfidence: typingConfidence
             )
-            onUpdate(MinutesVoiceActivityUpdate(audioRange: range, state: state,
-                                                confidentlyNonSpeech: confidentlyNonSpeech))
+            // Suspected typing can coexist with quiet speech. Never let that
+            // evidence authorize discarding source PCM as stationary ambience.
+            onUpdate(MinutesVoiceActivityUpdate(
+                audioRange: range, state: state, confidentlyNonSpeech: confidentlyNonSpeech,
+                allowsAmbientCorroboration: confidentlyNonSpeech && (0...0.3).contains(typingConfidence)
+            ))
         }
     }
 

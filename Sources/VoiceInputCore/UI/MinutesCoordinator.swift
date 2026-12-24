@@ -21,6 +21,21 @@ private enum MinutesAudioCoverage {
         return gaps
     }
 
+    static func excluding(_ disputed: [Range<Int>], from aligned: [Range<Int>]) -> [Range<Int>] {
+        aligned.flatMap { alignedRange in
+            var remaining = alignedRange
+            var coverage: [Range<Int>] = []
+            for range in disputed where range.overlaps(remaining) {
+                if remaining.lowerBound < range.lowerBound {
+                    coverage.append(remaining.lowerBound..<range.lowerBound)
+                }
+                remaining = min(remaining.upperBound, range.upperBound)..<remaining.upperBound
+            }
+            if !remaining.isEmpty { coverage.append(remaining) }
+            return coverage
+        }
+    }
+
     private static func sound(in range: Range<Int>, windows: [ContinuousAudioWindow]) -> ContinuousAudioWindow? {
         var samples: [Float] = []
         for window in windows where window.audioRange.overlaps(range) {
@@ -153,6 +168,28 @@ public final class MinutesCoordinator {
         var lastQualifiedActivity: ContinuousClock.Instant?
         var qualifiedActivityThrough: Int?
         var confidentNonSpeech: Range<Int>?
+        var ambientEvidence: Range<Int>?
+        var stationaryAmbience = MinutesStationaryAmbience()
+        var corroboratedAmbience: [Range<Int>] = []
+
+        func observeAmbience(_ window: ContinuousAudioWindow) {
+            let eligible = ambientEvidence.flatMap { evidence -> Range<Int>? in
+                let start = evidence.lowerBound + MinutesCoordinator.sampleRate
+                let end = evidence.upperBound - MinutesCoordinator.sampleRate / 2
+                return start < end ? start..<end : nil
+            }
+            for range in stationaryAmbience.observe(window, eligible: eligible) {
+                if let last = corroboratedAmbience.last, last.upperBound == range.lowerBound {
+                    corroboratedAmbience[corroboratedAmbience.count - 1] = last.lowerBound..<range.upperBound
+                } else {
+                    corroboratedAmbience.append(range)
+                }
+            }
+        }
+
+        func releaseAmbience(through end: Int) {
+            corroboratedAmbience.removeAll { $0.upperBound <= end }
+        }
         var activityMonitoringDegraded = false
         var processing: ContinuousAudioWindow?
         var processingDeadline: ContinuousClock.Instant?
@@ -212,7 +249,7 @@ public final class MinutesCoordinator {
         var volatilePiece: MinutesConfirmation.Piece?
         var unresolvedAudio: [ContinuousAudioWindow] = []
         var finalizedSpeechRanges: [Range<Int>] = []
-        var confirmedQuietRanges: [Range<Int>] = []
+        var suppressedRanges: [Range<Int>] = []
         var inputDeadline: ContinuousClock.Instant?
         var rotating = false
         var cancellingTimedOutRotation = false
@@ -317,18 +354,18 @@ public final class MinutesCoordinator {
             // A recognizer watermark can advance even when no text covers
             // the input. Preserve gaps with unaccounted acoustic evidence.
             let releasedRange = first.audioRange.lowerBound..<through
+            let coverage = MinutesAudioCoverage.excluding(suppressedRanges, from: finalizedSpeechRanges)
             let gaps = MinutesAudioCoverage.uncoveredSound(
-                in: releasedRange,
-                windows: unresolvedAudio,
-                covered: finalizedSpeechRanges + confirmedQuietRanges
+                in: releasedRange, windows: unresolvedAudio, covered: coverage + run.corroboratedAmbience
             )
-            let alignedSpeech = finalizedSpeechRanges.compactMap { range -> Range<Int>? in
+            let alignedSpeech = coverage.compactMap { range -> Range<Int>? in
                 let overlap = range.clamped(to: releasedRange)
                 return overlap.isEmpty ? nil : overlap
             }
             guard run.preserveGaps(gaps, alignedSpeech: alignedSpeech) else { return false }
+            run.releaseAmbience(through: through)
             finalizedSpeechRanges.removeAll { $0.upperBound <= through }
-            confirmedQuietRanges.removeAll { $0.upperBound <= through }
+            suppressedRanges.removeAll { $0.upperBound <= through }
             unresolvedAudio.removeAll { $0.audioRange.upperBound <= through }
             if let first = unresolvedAudio.first, first.audioRange.lowerBound < through {
                 let offset = through - first.audioRange.lowerBound
@@ -352,7 +389,7 @@ public final class MinutesCoordinator {
         case missingOrInvalidTranscript
     }
 
-    private static let sampleRate = 16_000
+    private nonisolated static let sampleRate = 16_000
     private let protection: MinutesProtection
     private let recorder: any MinutesAudioCapturing
     private let judge: Judge?
@@ -701,8 +738,10 @@ public final class MinutesCoordinator {
                   let window = recorder.drain(id: run.id, maxSamples: fetchLimit) else { break }
             stream.unresolvedAudio.append(window)
             let clip: AudioClip
-            if isConfidentQuiet(window.audioRange, in: run) {
-                stream.confirmedQuietRanges.append(window.audioRange)
+            let classifiedNonSpeech = isConfidentQuiet(window.audioRange, in: run)
+            run.observeAmbience(window)
+            if classifiedNonSpeech {
+                stream.suppressedRanges.append(window.audioRange)
                 clip = AudioClip(samples: [Float](repeating: 0, count: window.audioRange.count))
             } else {
                 clip = window.clip
@@ -928,18 +967,20 @@ public final class MinutesCoordinator {
                              recognitionAllowance(for: run, status: status))
         if fetchLimit > 0, (draining || status.pendingSampleCount >= fetchLimit),
            let window = recorder.drain(id: run.id, maxSamples: fetchLimit) {
-            run.assembler.append(window, confirmedQuiet: isConfidentQuiet(window.audioRange, in: run))
+            let classifiedNonSpeech = isConfidentQuiet(window.audioRange, in: run)
+            run.observeAmbience(window)
+            run.assembler.append(window, confirmedQuiet: classifiedNonSpeech)
         }
         // Keep the recorder queue draining into the bounded assembler while
         // the current clip is transcribed. Start only one recognition at a time.
         guard recognition == nil, run.processing == nil else { return }
         let inputEnded = draining && recorder.status(id: run.id)?.pendingSampleCount == 0
         switch run.assembler.next(final: inputEnded) {
-        case .utterance(let window, let speech):
-            recognize(window, speech: speech, in: run)
-        case .skipped(let window, let confirmedQuiet):
+        case .utterance(let window, let speech, let masked):
+            recognize(window, speech: speech, masked: masked, in: run)
+        case .skipped(let window):
             let gaps = MinutesAudioCoverage.uncoveredSound(in: window.audioRange, windows: [window],
-                                                           covered: confirmedQuiet)
+                                                           covered: run.corroboratedAmbience)
             guard run.preserveGaps(gaps) else {
                 // This prefix has already left the assembler. Keep its source
                 // audio once before the stop path collects the remaining tail.
@@ -948,6 +989,7 @@ public final class MinutesCoordinator {
                                  failure: .recoveryAudioLimit)
                 return
             }
+            run.releaseAmbience(through: window.audioRange.upperBound)
             run.frontier = window.audioRange.upperBound
             confirmAvailable(run)
             if inputEnded && run.assembler.isEmpty { finish(run) }
@@ -959,7 +1001,7 @@ public final class MinutesCoordinator {
         }
     }
 
-    private func recognize(_ window: ContinuousAudioWindow, speech: Range<Int>, in run: Run) {
+    private func recognize(_ window: ContinuousAudioWindow, speech: Range<Int>, masked: [Range<Int>], in run: Run) {
         run.processing = window
         run.processingDeadline = now().advanced(by: .seconds(12))
         let transcriber = run.transcriber
@@ -983,7 +1025,7 @@ public final class MinutesCoordinator {
                 result = .failure(error)
             }
             guard let self, self.releaseRecognition(ticket), let run else { return }
-            self.recognized(result, run: run, window: window)
+            self.recognized(result, run: run, window: window, masked: masked)
         }
     }
 
@@ -1014,7 +1056,7 @@ public final class MinutesCoordinator {
     }
 
     private func recognized(_ result: Result<MinutesTimedResult, Error>, run: Run,
-                            window: ContinuousAudioWindow) {
+                            window: ContinuousAudioWindow, masked: [Range<Int>]) {
         guard self.run === run else { return }
         guard !run.protected, !run.finished, protection.state.allowsRecording else { return }
         if let deadline = run.processingDeadline, now() >= deadline {
@@ -1033,6 +1075,7 @@ public final class MinutesCoordinator {
                 stopWithRecovery(run, reason: .recoveryCapacity, failure: .recoveryAudioLimit)
                 return
             }
+            run.releaseAmbience(through: window.audioRange.upperBound)
             run.processing = nil
             run.processingDeadline = nil
             publish()
@@ -1061,13 +1104,15 @@ public final class MinutesCoordinator {
             stopWithRecovery(run, reason: .capacity, failure: .candidateTooLarge)
             return
         }
+        let coverage = MinutesAudioCoverage.excluding(masked, from: batch.alignedSpeech)
         let gaps = MinutesAudioCoverage.uncoveredSound(in: window.audioRange, windows: [window],
-                                                        covered: batch.alignedSpeech)
-        guard run.preserveGaps(gaps, alignedSpeech: batch.alignedSpeech) else {
+                                                        covered: coverage + run.corroboratedAmbience)
+        guard run.preserveGaps(gaps, alignedSpeech: coverage) else {
             stopWithRecovery(run, reason: .recoveryCapacity,
                                  failure: .recoveryAudioLimit)
             return
         }
+        run.releaseAmbience(through: window.audioRange.upperBound)
         run.processing = nil
         run.processingDeadline = nil
         run.pieces = candidate
@@ -1421,6 +1466,15 @@ public final class MinutesCoordinator {
         } else {
             run.confidentNonSpeech = nil
         }
+        if update.allowsAmbientCorroboration, update.state == .nonSpeech {
+            if let previous = run.ambientEvidence, update.audioRange.lowerBound <= previous.upperBound {
+                run.ambientEvidence = previous.lowerBound..<update.audioRange.upperBound
+            } else {
+                run.ambientEvidence = update.audioRange
+            }
+        } else {
+            run.ambientEvidence = nil
+        }
         run.activityMonitoringDegraded = false
         run.lastQualifiedActivity = observedAt
         run.qualifiedActivityThrough = update.audioRange.upperBound
@@ -1440,6 +1494,7 @@ public final class MinutesCoordinator {
         run.lastQualifiedActivity = nil
         run.qualifiedActivityThrough = nil
         run.confidentNonSpeech = nil
+        run.ambientEvidence = nil
         applyPolicy(run.policy.suspendInactivity(at: time), run: run)
     }
 

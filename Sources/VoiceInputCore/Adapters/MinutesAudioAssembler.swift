@@ -4,8 +4,8 @@ import DictationCore
 /// Audio-drain windows are transport, so a window does not end a recognition clip.
 struct MinutesAudioAssembler {
     enum Event {
-        case utterance(ContinuousAudioWindow, speech: Range<Int>)
-        case skipped(ContinuousAudioWindow, confirmedQuiet: [Range<Int>])
+        case utterance(ContinuousAudioWindow, speech: Range<Int>, masked: [Range<Int>])
+        case skipped(ContinuousAudioWindow)
         case waiting
         case unresolved
     }
@@ -109,8 +109,9 @@ struct MinutesAudioAssembler {
         // continuation queued. The split only changes the recognition window.
         let window = makeWindow(0..<pause.upperBound)
         let speech = (origin + firstVoiced)..<(origin + pause.lowerBound)
+        let masked = confirmedQuietRanges.filter { $0.overlaps(window.audioRange) }
         discard(pause.upperBound)
-        return .utterance(window, speech: speech)
+        return .utterance(window, speech: speech, masked: masked)
     }
 
     mutating func takeUnresolved() -> ContinuousAudioWindow? {
@@ -125,15 +126,15 @@ struct MinutesAudioAssembler {
         if start > 0 { return takeSkipped(through: start) }
         let speech = (origin + firstVoiced)..<(origin + lastVoiced)
         let window = makeWindow(0..<end)
+        let masked = confirmedQuietRanges.filter { $0.overlaps(window.audioRange) }
         discard(end)
-        return .utterance(window, speech: speech)
+        return .utterance(window, speech: speech, masked: masked)
     }
 
     private mutating func takeSkipped(through end: Int) -> Event {
         let skipped = makeWindow(0..<end)
-        let quiet = confirmedQuietRanges.filter { $0.overlaps(skipped.audioRange) }
         discard(end)
-        return .skipped(skipped, confirmedQuiet: quiet)
+        return .skipped(skipped)
     }
 
     private func makeWindow(_ offsets: Range<Int>) -> ContinuousAudioWindow {

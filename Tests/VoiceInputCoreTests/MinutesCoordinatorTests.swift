@@ -942,7 +942,7 @@ final class MinutesCoordinatorTests: XCTestCase {
         let rotations = 37
         for seconds in 0..<(rotations * 8) {
             instant = start.advanced(by: .seconds(seconds))
-            input.addSilence()
+            input.addSamples([Float](repeating: 0.0005, count: 16_000))
             coordinator.update()
             if (seconds + 1).isMultiple(of: 8) {
                 let nextStream = (seconds + 1) / 8 + 1
@@ -964,7 +964,7 @@ final class MinutesCoordinatorTests: XCTestCase {
 
         for seconds in (rotations * 8)...330 {
             instant = start.advanced(by: .seconds(seconds))
-            input.addSilence()
+            input.addSamples([Float](repeating: 0.0005, count: 16_000))
             coordinator.update()
             if (seconds + 1).isMultiple(of: 8) {
                 let nextStream = (seconds + 1) / 8 + 1
@@ -977,6 +977,37 @@ final class MinutesCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.snapshot.stopReason, .inactivity)
         XCTAssertEqual(input.stops, [false])
         XCTAssertNil(coordinator.recovery())
+    }
+
+    func testStationaryLoudAmbienceReachesFiveMinuteInactivityWarning() async throws {
+        let input = TestCapture()
+        let recognition = ControlledStreamingRecognition()
+        let activity = TestVoiceActivity()
+        activity.confidentlyNonSpeech = true
+        let start = ContinuousClock().now
+        var instant = start
+        let coordinator = MinutesCoordinator(
+            protection: MinutesProtection(notifications: NotificationCenter(), permitsSleepOnly: true),
+            recorder: input, judge: nil, now: { instant }, activityFactory: activity.make
+        )
+        try coordinator.start(mode: .silence(.init()), transcriber: recognition, language: "ja")
+        let hum = (0..<4_000).map { Float(0.08 * sin(Double($0) * .pi / 20)) }
+        for tick in 0...1_200 {
+            instant = start + .milliseconds(250 * tick)
+            input.addSamples(hum)
+            coordinator.update()
+            let expected = max(0, (tick - 1) * 4_000)
+            await recognition.waitUntilReceived(expected)
+            await recognition.progress(through: expected, revision: tick + 1)
+            guard coordinator.snapshot.isRecording else { return XCTFail("Ambience stopped capture at tick \(tick)") }
+        }
+        XCTAssertEqual(coordinator.snapshot.warning?.reason, .inactivity)
+        coordinator.stop()
+        await eventually { coordinator.update(); return !coordinator.snapshot.isFinishing }
+        let recoveredSamples = coordinator.recovery()?.audio.reduce(0) { $0 + $1.audioRange.count } ?? 0
+        // Watermarks can release a partial frame before enough PCM arrives
+        // to classify it. That fragment remains recoverable.
+        XCTAssertLessThan(recoveredSamples, 10 * 16_000)
     }
 
     func testTimedBatchRejectsOutOfBoundsRangeWithoutFallingBackToUntimedText() async throws {
@@ -1700,7 +1731,7 @@ final class MinutesCoordinatorTests: XCTestCase {
         XCTAssertNil(coordinator.confirmedMinutes)
     }
 
-    func testShortStreamingWatermarkStepsExcludeClassifiedQuietInteriors() async throws {
+    func testShortStreamingWatermarkStepsPreserveClassifiedEnergeticInteriors() async throws {
         let input = TestCapture()
         let recognition = ControlledStreamingRecognition()
         let activity = TestVoiceActivity()
@@ -1715,7 +1746,7 @@ final class MinutesCoordinatorTests: XCTestCase {
         try coordinator.start(mode: .silence(.init()), transcriber: recognition, language: "ja")
 
         activity.confidentlyNonSpeech = true
-        let chunk = [Float](repeating: 0.1, count: 1_600)
+        let chunk: [Float] = (0..<1_600).map { $0.isMultiple(of: 29) ? 0.04 : 0.003 }
         for tick in 0..<35 {
             instant = start.advanced(by: .milliseconds(tick * 100))
             input.addSamples(chunk)
@@ -1725,17 +1756,40 @@ final class MinutesCoordinatorTests: XCTestCase {
         for (index, end) in [16_000, 16_480, 17_440].enumerated() {
             await recognition.progress(through: end, revision: index + 1)
         }
+        await recognition.send("認識範囲は雑音区間にも重なる", range: 17_440..<32_000,
+                               revision: 4, final: true, through: 32_000)
         center.post(name: NSWorkspace.willSleepNotification, object: nil)
         center.post(name: NSWorkspace.didWakeNotification, object: nil)
 
         let recovered = try XCTUnwrap(coordinator.recovery()?.audio)
-        let classifiedQuiet = 16_000..<17_440
-        XCTAssertFalse(recovered.contains { $0.audioRange.overlaps(classifiedQuiet) })
-        assertCoverage(recovered.filter { $0.audioRange.upperBound <= classifiedQuiet.lowerBound },
-                       from: 0, through: classifiedQuiet.lowerBound)
-        assertCoverage(recovered.filter { $0.audioRange.lowerBound >= classifiedQuiet.upperBound },
-                       from: classifiedQuiet.upperBound, through: 56_000)
-        XCTAssertTrue(recovered.allSatisfy { $0.clip.samples.allSatisfy { $0 == 0.1 } })
+        assertCoverage(recovered, from: 0, through: 56_000)
+        XCTAssertEqual(recovered.flatMap { $0.clip.samples }, Array(repeating: chunk, count: 35).flatMap { $0 })
+    }
+
+    func testTypingEvidenceKeepsStationaryOriginalEvenWithFinalAlignment() async throws {
+        let input = TestCapture()
+        let recognition = ControlledStreamingRecognition()
+        let activity = TestVoiceActivity()
+        activity.confidentlyNonSpeech = true
+        activity.allowsAmbientCorroboration = false
+        let coordinator = MinutesCoordinator(
+            protection: MinutesProtection(notifications: NotificationCenter(), permitsSleepOnly: true),
+            recorder: input, judge: nil, now: { .now }, activityFactory: activity.make
+        )
+        try coordinator.start(mode: .silence(.init()), transcriber: recognition, language: "ja")
+        let mixed = (0..<1_600).map { Float(0.008 * sin(Double($0) * .pi / 20)) }
+        for _ in 0..<35 {
+            input.addSamples(mixed)
+            coordinator.update()
+        }
+        await recognition.waitUntilReceived(48_000)
+        await recognition.send("前後の認識が静かな音声と重なる", range: 16_000..<48_000,
+                               revision: 1, final: true, through: 48_000)
+        coordinator.stop()
+        await eventually { coordinator.update(); return !coordinator.snapshot.isFinishing }
+        let recovered = try XCTUnwrap(coordinator.recovery()?.audio)
+        assertCoverage(recovered, from: 0, through: 56_000)
+        XCTAssertEqual(recovered.flatMap { $0.clip.samples }, Array(repeating: mixed, count: 35).flatMap { $0 })
     }
 
     private func eventuallyAsync(_ predicate: () async -> Bool,
@@ -1859,6 +1913,7 @@ private final class TestVoiceActivity: MinutesVoiceActivity {
     private(set) var cancelled = false
     private(set) var submitted: [Range<Int>] = []
     var confidentlyNonSpeech = false
+    var allowsAmbientCorroboration: Bool?
     var automaticNonSpeech: Bool
     var onCancel: (() -> Void)?
 
@@ -1878,7 +1933,8 @@ private final class TestVoiceActivity: MinutesVoiceActivity {
     func submit(_ window: ContinuousAudioWindow) throws {
         submitted.append(window.audioRange)
         if confidentlyNonSpeech {
-            update?(.init(audioRange: window.audioRange, state: .nonSpeech, confidentlyNonSpeech: true))
+            update?(.init(audioRange: window.audioRange, state: .nonSpeech, confidentlyNonSpeech: true,
+                          allowsAmbientCorroboration: allowsAmbientCorroboration))
         } else if automaticNonSpeech {
             send(.nonSpeech, range: window.audioRange)
         }
