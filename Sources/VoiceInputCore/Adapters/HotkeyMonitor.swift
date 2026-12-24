@@ -2,6 +2,15 @@ import CoreGraphics
 import Foundation
 import DictationCore
 
+/// Dedicated toggle choices use the same exact modifiers. Virtual key codes
+/// are physical keys, independent of the current keyboard layout.
+public enum MinutesShortcut: Int64, CaseIterable {
+    case returnKey = 36
+    case space = 49
+
+    var title: String { self == .returnKey ? "⌃⌥↩" : "⌃⌥Space" }
+}
+
 /// Pure push-to-talk logic for Option+Space, independent of any event tap.
 struct HotkeyStateMachine {
     static let spaceKeyCode: Int64 = 49
@@ -87,11 +96,20 @@ public enum HotkeyError: Error, CustomStringConvertible {
 @MainActor
 public final class HotkeyMonitor {
     public var onEvent: ((HotkeyEvent) -> Void)?
+    public var onMinutesToggle: (() -> Void)? {
+        didSet {
+            // A disabled interval invalidates presses queued before it.
+            if oldValue != nil, onMinutesToggle == nil { minutesToggleGeneration &+= 1 }
+        }
+    }
+    public var minutesShortcut: MinutesShortcut = .returnKey
 
     private var machine = HotkeyStateMachine()
     private var tap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var retainedSelf: Unmanaged<HotkeyMonitor>?
+    private var swallowedMinutesKeys: Set<Int64> = []
+    private var minutesToggleGeneration: UInt64 = 0
 
     public init() {}
 
@@ -135,6 +153,7 @@ public final class HotkeyMonitor {
         tap = nil
         runLoopSource = nil
         let pending = machine.reset()
+        swallowedMinutesKeys.removeAll()
         retainedSelf?.release()
         retainedSelf = nil
         if let pending { deliver(pending) }
@@ -148,7 +167,7 @@ public final class HotkeyMonitor {
     }
 
     /// Returns true if the event must be swallowed.
-    fileprivate func handle(type: CGEventType, event: CGEvent) -> Bool {
+    func handle(type: CGEventType, event: CGEvent) -> Bool {
         let input: HotkeyStateMachine.Input
         switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
@@ -157,13 +176,32 @@ public final class HotkeyMonitor {
             if let pending = machine.reset(keepSwallowingSpace: true) { deliver(pending) }
             return false
         case .keyDown:
+            let key = event.getIntegerValueField(.keyboardEventKeycode)
+            let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+            if isRepeat, swallowedMinutesKeys.contains(key) { return true }
+            if !isRepeat { swallowedMinutesKeys.remove(key) }
+            if !isRepeat, onMinutesToggle != nil, key == minutesShortcut.rawValue,
+               event.flags.contains([.maskControl, .maskAlternate]),
+               event.flags.isDisjoint(with: [.maskCommand, .maskShift]) {
+                swallowedMinutesKeys.insert(key)
+                let generation = minutesToggleGeneration
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, self.minutesToggleGeneration == generation else { return }
+                        self.onMinutesToggle?()
+                    }
+                }
+                return true
+            }
             input = .keyDown(
-                keyCode: event.getIntegerValueField(.keyboardEventKeycode),
+                keyCode: key,
                 optionHeld: Self.isOptionOnly(event.flags),
-                isRepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+                isRepeat: isRepeat
             )
         case .keyUp:
-            input = .keyUp(keyCode: event.getIntegerValueField(.keyboardEventKeycode))
+            let key = event.getIntegerValueField(.keyboardEventKeycode)
+            if swallowedMinutesKeys.remove(key) != nil { return true }
+            input = .keyUp(keyCode: key)
         case .flagsChanged:
             input = .flagsChanged(optionHeld: Self.isOptionOnly(event.flags))
         default:

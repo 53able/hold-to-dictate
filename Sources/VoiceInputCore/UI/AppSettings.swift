@@ -9,6 +9,10 @@ struct AppSettings {
     private static let incrementalEnabledKey = "incrementalEnabled"
 
     private static let dockVisibleKey = "dockVisible"
+    private static let minutesOverlayKey = "minutesOverlay"
+    private static let minutesLineKey = "minutesLineTenths"
+    private static let minutesParagraphKey = "minutesParagraphTenths"
+    private static let minutesShortcutKey = "minutesShortcutKey"
 
     let defaults: UserDefaults
 
@@ -39,5 +43,34 @@ struct AppSettings {
     var dockVisible: Bool {
         get { defaults.object(forKey: Self.dockVisibleKey) as? Bool ?? true }
         nonmutating set { defaults.set(newValue, forKey: Self.dockVisibleKey) }
+    }
+
+    var minutesConfirmationMode: MinutesConfirmation.Mode {
+        minutesOverlay ? .contextual : .silence(minutesSilence)
+    }
+
+    var minutesOverlay: Bool {
+        get { defaults.bool(forKey: Self.minutesOverlayKey) }
+        nonmutating set { defaults.set(newValue, forKey: Self.minutesOverlayKey) }
+    }
+
+    var minutesSilence: MinutesSilenceSettings {
+        get {
+            let line = defaults.object(forKey: Self.minutesLineKey) as? Int ?? 8
+            let paragraph = defaults.object(forKey: Self.minutesParagraphKey) as? Int ?? 20
+            return MinutesSilenceSettings(lineTenths: line, paragraphTenths: paragraph)
+        }
+        nonmutating set {
+            defaults.set(newValue.lineTenths, forKey: Self.minutesLineKey)
+            defaults.set(newValue.paragraphTenths, forKey: Self.minutesParagraphKey)
+        }
+    }
+
+    var minutesShortcut: MinutesShortcut {
+        get {
+            let raw = defaults.object(forKey: Self.minutesShortcutKey) as? Int64
+            return raw.flatMap(MinutesShortcut.init(rawValue:)) ?? .returnKey
+        }
+        nonmutating set { defaults.set(newValue.rawValue, forKey: Self.minutesShortcutKey) }
     }
 }

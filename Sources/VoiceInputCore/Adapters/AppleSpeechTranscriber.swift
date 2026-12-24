@@ -1,12 +1,13 @@
 #if compiler(>=6.2)
 import AVFoundation
+import CoreMedia
 import DictationCore
 import Speech
 
 /// A single Japanese recognition stream per key press, including pauses.
 @available(macOS 26, *)
 @MainActor
-final class AppleSpeechTranscriber: Transcriber, LiveAudioInput {
+final class AppleSpeechTranscriber: MinutesStreamingTranscriber, MinutesTimedTranscriber, LiveAudioInput {
     private enum Failure: LocalizedError {
         case unavailable, format, input
         var errorDescription: String? {
@@ -19,6 +20,8 @@ final class AppleSpeechTranscriber: Transcriber, LiveAudioInput {
     }
 
     private var recording: Recording?
+
+    nonisolated var needsQuietRotation: Bool { true }
 
     private static func locale() async throws -> Locale {
         guard SpeechTranscriber.isAvailable,
@@ -70,6 +73,145 @@ final class AppleSpeechTranscriber: Transcriber, LiveAudioInput {
             try await task.value
         } onCancel: {
             task.cancel()
+        }
+    }
+
+    /// Use bounded clips with a speech boundary established by the caller.
+    /// Finishing these clips makes the model finalize a phrase even on systems
+    /// where the indefinite stream only emits volatile Japanese results.
+    func transcribeTimed(_ clip: AudioClip, language: String?) async throws -> [MinutesConfirmation.Piece] {
+        guard !clip.samples.isEmpty else { return [] }
+        let input = AsyncStream<AudioClip> { continuation in
+            continuation.yield(clip)
+            continuation.finish()
+        }
+        var pieces: [MinutesConfirmation.Piece] = []
+        try await transcribeMinutes(input, language: language) { update in
+            if update.isPhraseFinal, let piece = update.piece {
+                pieces.append(piece)
+            }
+        }
+        guard pieces.allSatisfy({ $0.audioRange.upperBound <= clip.samples.count }),
+              zip(pieces, pieces.dropFirst()).allSatisfy({
+                  $0.audioRange.upperBound <= $1.audioRange.lowerBound
+              }) else { throw Failure.input }
+        return pieces
+    }
+
+    func transcribeMinutes(
+        _ input: AsyncStream<AudioClip>, language: String?,
+        onUpdate: @escaping @MainActor @Sendable (MinutesStreamingUpdate) -> Void
+    ) async throws {
+        let module = SpeechTranscriber(locale: try await Self.locale(),
+                                       preset: .timeIndexedProgressiveTranscription)
+        let format = try await Self.format(for: module)
+        let pcm = try MinutesPCMConversion(format: format)
+        let analyzer = SpeechAnalyzer(modules: [module])
+        let preparedAudio = input.map { try await pcm.prepare($0) }
+
+        try await withTaskCancellationHandler {
+            do {
+                try Task.checkCancellation()
+                try await analyzer.prepareToAnalyze(in: format)
+                let finalRevision = try await withThrowingTaskGroup(of: Int?.self) { group in
+                    group.addTask {
+                        do {
+                            let lastSample = try await analyzer.analyzeSequence(preparedAudio)
+                            try Task.checkCancellation()
+                            if let lastSample {
+                                try await analyzer.finalizeAndFinish(through: lastSample)
+                            } else {
+                                await analyzer.cancelAndFinishNow()
+                            }
+                            return nil
+                        } catch {
+                            await analyzer.cancelAndFinishNow()
+                            throw error
+                        }
+                    }
+                    group.addTask {
+                        do {
+                            var revision = 0
+                            for try await result in module.results {
+                                try Task.checkCancellation()
+                                revision += 1
+                                let text = String(result.text.characters)
+                                let piece = try Self.timedPiece(text, range: result.range)
+                                let update = MinutesStreamingUpdate(
+                                    piece: piece, isPhraseFinal: result.isFinal, revision: revision,
+                                    processedThrough: Self.sampleOffset(result.resultsFinalizationTime)
+                                )
+                                await onUpdate(update)
+                            }
+                            return revision
+                        } catch {
+                            await analyzer.cancelAndFinishNow()
+                            throw error
+                        }
+                    }
+                    var lastRevision = 0
+                    for try await revision in group {
+                        if let revision { lastRevision = revision }
+                    }
+                    return lastRevision
+                }
+                try Task.checkCancellation()
+                onUpdate(MinutesStreamingUpdate(piece: nil, isPhraseFinal: false,
+                                                revision: finalRevision + 1,
+                                                processedThrough: await pcm.convertedSamples))
+            } catch {
+                await analyzer.cancelAndFinishNow()
+                throw error
+            }
+        } onCancel: {
+            Task { await analyzer.cancelAndFinishNow() }
+        }
+    }
+
+    nonisolated static func sampleOffset(_ time: CMTime) -> Int? {
+        guard time.isNumeric, time.epoch == 0, time >= .zero else { return nil }
+        let sampleTime = CMTimeConvertScale(time, timescale: 16_000, method: .roundHalfAwayFromZero)
+        guard sampleTime.isNumeric else { return nil }
+        return Int(exactly: sampleTime.value)
+    }
+
+    nonisolated static func timedPiece(_ text: String, range: CMTimeRange) throws -> MinutesConfirmation.Piece? {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        guard let start = sampleOffset(range.start), let end = sampleOffset(range.end), start < end else {
+            throw Failure.input
+        }
+        return MinutesConfirmation.Piece(audioRange: start..<end, text: text)
+    }
+
+    /// The analyzer pulls converted chunks directly. There is no second audio
+    /// queue between the caller's bounded input and the analyzer.
+    private actor MinutesPCMConversion {
+        let source: AVAudioFormat
+        let format: AVAudioFormat
+        let converter: AVAudioConverter
+        private(set) var convertedSamples = 0
+
+        init(format: AVAudioFormat) throws {
+            guard let source = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1),
+                  let converter = AVAudioConverter(from: source, to: format) else { throw Failure.format }
+            self.source = source
+            self.format = format
+            self.converter = converter
+        }
+
+        func prepare(_ clip: AudioClip) throws -> AnalyzerInput {
+            try Task.checkCancellation()
+            guard let frames = AVAudioFrameCount(exactly: clip.samples.count), frames > 0,
+                  let buffer = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: frames),
+                  let destination = buffer.floatChannelData?[0],
+                  let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames)
+            else { throw Failure.input }
+            buffer.frameLength = frames
+            destination.update(from: clip.samples, count: clip.samples.count)
+            try converter.convert(to: output, from: buffer)
+            guard output.frameLength == frames else { throw Failure.input }
+            convertedSamples += clip.samples.count
+            return AnalyzerInput(buffer: output)
         }
     }
 

@@ -1,0 +1,1525 @@
+import DictationCore
+import Foundation
+
+/// A conservative check for audio custody. Energy in an uncovered area keeps
+/// the source audio available for recovery. It does not establish speech.
+private enum MinutesAudioCoverage {
+    private static let frameSize = 480
+
+    static func uncoveredSound(in inspected: Range<Int>, windows: [ContinuousAudioWindow],
+                               covered: [Range<Int>]) -> [ContinuousAudioWindow] {
+        var gaps: [ContinuousAudioWindow] = []
+        var next = inspected.lowerBound
+        for range in covered.sorted(by: { $0.lowerBound < $1.lowerBound }) {
+            guard next < inspected.upperBound else { break }
+            if range.upperBound <= next { continue }
+            let gapEnd = min(inspected.upperBound, range.lowerBound)
+            if next < gapEnd, let gap = sound(in: next..<gapEnd, windows: windows) { gaps.append(gap) }
+            next = max(next, min(inspected.upperBound, range.upperBound))
+        }
+        if next < inspected.upperBound, let gap = sound(in: next..<inspected.upperBound, windows: windows) { gaps.append(gap) }
+        return gaps
+    }
+
+    static func excluding(_ disputed: [Range<Int>], from aligned: [Range<Int>]) -> [Range<Int>] {
+        aligned.flatMap { alignedRange in
+            var remaining = alignedRange
+            var coverage: [Range<Int>] = []
+            for range in disputed where range.overlaps(remaining) {
+                if remaining.lowerBound < range.lowerBound {
+                    coverage.append(remaining.lowerBound..<range.lowerBound)
+                }
+                remaining = min(remaining.upperBound, range.upperBound)..<remaining.upperBound
+            }
+            if !remaining.isEmpty { coverage.append(remaining) }
+            return coverage
+        }
+    }
+
+    private static func sound(in range: Range<Int>, windows: [ContinuousAudioWindow]) -> ContinuousAudioWindow? {
+        var samples: [Float] = []
+        for window in windows where window.audioRange.overlaps(range) {
+            let start = max(range.lowerBound, window.audioRange.lowerBound) - window.audioRange.lowerBound
+            let end = min(range.upperBound, window.audioRange.upperBound) - window.audioRange.lowerBound
+            samples.append(contentsOf: window.clip.samples[start..<end])
+        }
+        // The recognizer may advance in steps shorter than the speech gate.
+        // Keep a gap if even one frame or partial frame reaches the noise floor.
+        let threshold = SpeechGate.silenceRMSThreshold
+        let containsEnergy = stride(from: 0, to: samples.count, by: frameSize).contains { start in
+            let frame = samples[start..<min(start + frameSize, samples.count)]
+            let power = frame.reduce(Float(0)) { $0 + $1 * $1 } / Float(frame.count)
+            return power >= threshold * threshold
+        }
+        return containsEnergy ? ContinuousAudioWindow(audioRange: range, clip: AudioClip(samples: samples)) : nil
+    }
+}
+
+@MainActor
+protocol MinutesAudioCapturing: AnyObject {
+    func start(id: UUID, pendingSampleLimit: Int) throws
+    func drain(id: UUID, maxSamples: Int) -> ContinuousAudioWindow?
+    func peek(id: UUID, from offset: Int, maxSamples: Int) -> ContinuousAudioWindow?
+    func status(id: UUID) -> ContinuousRecordingStatus?
+    func sealForProtection(id: UUID)
+    func stop(id: UUID, protected: Bool)
+}
+
+extension ContinuousRecorder: MinutesAudioCapturing {}
+
+@MainActor
+public final class MinutesCoordinator {
+    public typealias Judge = @Sendable (MinutesConfirmation.Request) async throws -> MinutesConfirmation.Decision
+    typealias ActivityFactory = @MainActor (
+        @escaping (MinutesVoiceActivityUpdate) -> Void, @escaping () -> Void
+    ) throws -> any MinutesVoiceActivity
+
+    public enum StartError: LocalizedError {
+        case protectionUnavailable, sessionBusy, judgmentUnavailable
+
+        public var errorDescription: String? {
+            switch self {
+            case .protectionUnavailable: return "画面ロックの監視を確認できないため、議事録を開始できません。"
+            case .sessionBusy: return "前の議事録の処理または回収が残っています。"
+            case .judgmentUnavailable: return "端末内AIの確定判断を利用できません。"
+            }
+        }
+    }
+
+    public enum StopReason: Sendable, Equatable {
+        case manual, inactivity, duration, protection, capacity, recoveryCapacity, recognition
+    }
+
+    /// Stable diagnostic categories for replay. Never store an underlying error or transcript.
+    enum StopFailure: String {
+        case captureStartFailed, captureFailed
+        case batchTimeout, batchFailed, batchInvalidTranscript
+        case streamCloseTimeout, streamInputDiscontinuity, streamInputTerminated
+        case streamInvalidPiece, streamInvalidProgress, streamInvalidCandidate
+        case streamFailed, streamEndedEarly, streamRotationIncomplete
+        case captureBacklog, assemblerLimit, streamUnresolvedLimit, streamInputBacklog
+        case candidateTooLarge, batchInvalidCandidate, confirmedOutputRejected, recoveryAudioLimit
+    }
+
+    /// Opt-in replay observations. No transcript, prompt, or audio payload is exposed.
+    enum ReplayEvent {
+        enum RecognitionEnd: String, Equatable {
+            case normal, recovery, protection
+        }
+
+        enum JudgmentOutcome: String, Equatable {
+            case waiting, queued, stale, queueRejected, error, cancelled, timedOut
+        }
+
+        case stableHead(Range<Int>?, at: ContinuousClock.Instant)
+        case judgmentStarted(id: UUID, sequence: Int, revision: Int, final: Bool,
+                             stable: Range<Int>, at: ContinuousClock.Instant, deadline: ContinuousClock.Instant)
+        case judgmentDeadline(id: UUID, at: ContinuousClock.Instant)
+        case judgmentInvalidated(id: UUID, reason: MinutesConfirmation.ReplayInvalidation, at: ContinuousClock.Instant)
+        case judgmentResolved(id: UUID, outcome: JudgmentOutcome, at: ContinuousClock.Instant)
+        case candidateDiagnostics(MinutesConfirmation.ReplayCandidateDiagnostics)
+        case confirmed(id: UUID, range: Range<Int>, at: ContinuousClock.Instant)
+        case recognitionEnded(RecognitionEnd)
+        case finished(stableCandidate: Bool, volatileCandidate: Bool)
+    }
+
+    public struct Snapshot: Equatable {
+        public let isRecording: Bool
+        public let isFinishing: Bool
+        public let allowsRecording: Bool
+        public let startedAt: ContinuousClock.Instant?
+        public let warning: MinutesStopPolicy.Warning?
+        public let stopReason: StopReason?
+        let stopFailure: StopFailure?
+        public let destinationName: String?
+        public let pendingCount: Int
+        public let activityMonitoringDegraded: Bool
+        public let draft: String?
+        public let hasRecovery: Bool
+        /// Safe for quit confirmation while protected. No body, count or destination is exposed.
+        public let hasRetainedContent: Bool
+        public let hasUnrecognizedAudio: Bool
+        public let judgmentFailed: Bool
+    }
+
+    public struct Recovery {
+        public let pending: [String]
+        public let draft: String?
+        public let audio: [ContinuousAudioWindow]
+    }
+
+    private final class Run {
+        let id = UUID()
+        let transcriber: any Transcriber
+        let language: String?
+        var session: MinutesSession
+        var confirmation: MinutesConfirmation
+        var policy: MinutesStopPolicy
+        var pieces: [MinutesConfirmation.Piece] = []
+        var revision = 0
+        var frontier = 0
+        var lastQueuedEnd = 0
+        var assembler = MinutesAudioAssembler()
+        var stream: StreamingRun?
+        var activity: (any MinutesVoiceActivity)?
+        var activitySubmittedThrough = 0
+        var activityClassifiedThrough = 0
+        var lastActivitySubmission: ContinuousClock.Instant?
+        var lastQualifiedActivity: ContinuousClock.Instant?
+        var qualifiedActivityThrough: Int?
+        var confidentNonSpeech: Range<Int>?
+        var ambientEvidence: Range<Int>?
+        var stationaryAmbience = MinutesStationaryAmbience()
+        var corroboratedAmbience: [Range<Int>] = []
+
+        func observeAmbience(_ window: ContinuousAudioWindow) {
+            let eligible = ambientEvidence.flatMap { evidence -> Range<Int>? in
+                let start = evidence.lowerBound + MinutesCoordinator.sampleRate
+                let end = evidence.upperBound - MinutesCoordinator.sampleRate / 2
+                return start < end ? start..<end : nil
+            }
+            for range in stationaryAmbience.observe(window, eligible: eligible) {
+                if let last = corroboratedAmbience.last, last.upperBound == range.lowerBound {
+                    corroboratedAmbience[corroboratedAmbience.count - 1] = last.lowerBound..<range.upperBound
+                } else {
+                    corroboratedAmbience.append(range)
+                }
+            }
+        }
+
+        func releaseAmbience(through end: Int) {
+            corroboratedAmbience.removeAll { $0.upperBound <= end }
+        }
+        var activityMonitoringDegraded = false
+        var processing: ContinuousAudioWindow?
+        var processingDeadline: ContinuousClock.Instant?
+        var retainedAudio: [ContinuousAudioWindow] = []
+        private var recoveryBudget = MinutesRecoveryBudget()
+
+        func preserveGaps(_ gaps: [ContinuousAudioWindow], alignedSpeech: [Range<Int>] = []) -> Bool {
+            guard recoveryBudget.admit(gaps: gaps.map(\.audioRange), alignedSpeech: alignedSpeech) else { return false }
+            retainedAudio.append(contentsOf: gaps)
+            for gap in gaps {
+                confirmation.recordUnrecognizedAudio(gap.audioRange)
+            }
+            return true
+        }
+
+        var captureStopRequested = false
+        var stopReason: StopReason?
+        var stopFailure: StopFailure?
+        var starting = true
+        var protected = false
+        var finished = false
+        var judgmentInvalidated = false
+        var lastJudgedEnd = 0
+        var judgmentFailed = false
+        var finalJudgmentRequested = false
+        var judgmentDeadline: ContinuousClock.Instant?
+        var judgmentTimedOut = false
+        var replayRequestCount = 0
+        var replayInvalidationReported = false
+        var replayStableHead: MinutesConfirmation.Piece?
+        var replayRecognitionReported = false
+
+        init(transcriber: any Transcriber, language: String?,
+             mode: MinutesConfirmation.Mode, now: ContinuousClock.Instant) {
+            self.transcriber = transcriber
+            self.language = language
+            session = MinutesSession()
+            confirmation = MinutesConfirmation(mode: mode)
+            policy = MinutesStopPolicy(startedAt: now, monitorInactivityFromStart: false)
+        }
+
+        func enqueue(_ text: String, range: Range<Int>) -> Bool {
+            guard case .queued = session.confirm(text, audioRange: range) else { return false }
+            lastQueuedEnd = range.upperBound
+            return true
+        }
+    }
+
+    @MainActor
+    private final class StreamingRun {
+        let input: AsyncStream<AudioClip>.Continuation
+        let baseOffset: Int
+        let needsQuietRotation: Bool
+        var submittedThrough: Int
+        var processedThrough: Int
+        var latestRevision = -1
+        var volatilePiece: MinutesConfirmation.Piece?
+        var unresolvedAudio: [ContinuousAudioWindow] = []
+        var finalizedSpeechRanges: [Range<Int>] = []
+        var suppressedRanges: [Range<Int>] = []
+        var inputDeadline: ContinuousClock.Instant?
+        var rotating = false
+        var cancellingTimedOutRotation = false
+        var completed = false
+        private(set) var speechEnvelope: Range<Int>?
+        private var firstEnergyOffset: Int?
+        private var quietSamples = 0
+        private var heardEnergy = false
+        private var lowEnergyFrames = 0
+        private var silentFrames = 0
+
+        private static let rotationWindowSize = 320
+
+        var rotationFrameSize: Int? {
+            needsQuietRotation && heardEnergy && submittedThrough - baseOffset >= 6 * 16_000 ? Self.rotationWindowSize : nil
+        }
+
+        init(input: AsyncStream<AudioClip>.Continuation, baseOffset: Int, needsQuietRotation: Bool) {
+            self.input = input
+            self.baseOffset = baseOffset
+            self.needsQuietRotation = needsQuietRotation
+            submittedThrough = baseOffset
+            processedThrough = baseOffset
+        }
+
+        /// Stabilize only the recognizer at acoustic gaps. Output policy is
+        /// evaluated independently on the resulting stable phrase.
+        func shouldRotate(after clip: AudioClip, minimumQuietSamples: Int) -> Bool {
+            guard needsQuietRotation else { return false }
+            let frameSize = 480
+            let threshold = MinutesAudioAssembler.boundaryThreshold(after: heardEnergy ? submittedThrough - baseOffset : 0)
+            func isQuiet(_ range: Range<Int>) -> Bool {
+                let power = clip.samples[range].reduce(Float(0)) { $0 + $1 * $1 } / Float(range.count)
+                return power < threshold * threshold
+            }
+            var trailingQuiet = 0
+            var end = clip.samples.count
+            while end > 0 {
+                let start = max(0, end - frameSize)
+                if !isQuiet(start..<end) { break }
+                trailingQuiet += end - start
+                end = start
+            }
+            if end > 0, !heardEnergy {
+                heardEnergy = true
+                let first = stride(from: 0, to: clip.samples.count, by: frameSize).first {
+                    !isQuiet($0..<min($0 + frameSize, clip.samples.count))
+                }
+                firstEnergyOffset = submittedThrough - clip.samples.count + (first ?? 0)
+            }
+            quietSamples = end == 0 ? quietSamples + trailingQuiet : trailingQuiet
+            if heardEnergy {
+                let earlierPause = corroboratedPause(in: clip)
+                let pause = max(quietSamples, earlierPause)
+                guard pause >= minimumQuietSamples else { return false }
+                // Apple can assign the whole analyzed clip (including quiet)
+                // to one result. Preserve the raw progress watermark and use
+                // acoustic bounds only for the phrase's pause calculations.
+                if let start = firstEnergyOffset, start < submittedThrough - pause {
+                    speechEnvelope = start..<(submittedThrough - pause)
+                }
+                return true
+            }
+            // A silent analyzer may emit no progress until EOF. Closing at a
+            // bounded quiet interval keeps the main five-minute timer usable.
+            return quietSamples >= 8 * 16_000
+        }
+
+        /// Between 6 and 12 seconds, the higher boundary ceiling is safe
+        /// only with a sustained pause corroborated by genuinely quiet frames.
+        /// Score complete 20 ms transport windows so a following word is
+        /// never already in the old stream when the pause becomes actionable.
+        private func corroboratedPause(in clip: AudioClip) -> Int {
+            let frameSize = Self.rotationWindowSize
+            guard submittedThrough - baseOffset - clip.samples.count >= 6 * 16_000,
+                  clip.samples.count == frameSize else {
+                lowEnergyFrames = 0
+                silentFrames = 0
+                return 0
+            }
+            let power = clip.samples.reduce(Float(0)) { $0 + $1 * $1 } / Float(frameSize)
+            let ceiling = MinutesAudioAssembler.boundaryThreshold(after: 12 * 16_000)
+            guard power < ceiling * ceiling else {
+                lowEnergyFrames = 0
+                silentFrames = 0
+                return 0
+            }
+            lowEnergyFrames += 1
+            let silence = SpeechGate.silenceRMSThreshold
+            if power < silence * silence { silentFrames += 1 }
+            return lowEnergyFrames >= 15 && silentFrames >= 9 ? lowEnergyFrames * frameSize : 0
+        }
+
+        var unresolvedSampleCount: Int {
+            submittedThrough - (unresolvedAudio.first?.audioRange.lowerBound ?? submittedThrough)
+        }
+
+        func releaseFinalizedAudio(in run: Run) -> Bool {
+            let through = min(processedThrough, volatilePiece?.audioRange.lowerBound ?? processedThrough)
+            guard let first = unresolvedAudio.first, first.audioRange.lowerBound < through else { return true }
+
+            // A recognizer watermark can advance even when no text covers
+            // the input. Preserve gaps with unaccounted acoustic evidence.
+            let releasedRange = first.audioRange.lowerBound..<through
+            let coverage = MinutesAudioCoverage.excluding(suppressedRanges, from: finalizedSpeechRanges)
+            let gaps = MinutesAudioCoverage.uncoveredSound(
+                in: releasedRange, windows: unresolvedAudio, covered: coverage + run.corroboratedAmbience
+            )
+            let alignedSpeech = coverage.compactMap { range -> Range<Int>? in
+                let overlap = range.clamped(to: releasedRange)
+                return overlap.isEmpty ? nil : overlap
+            }
+            guard run.preserveGaps(gaps, alignedSpeech: alignedSpeech) else { return false }
+            run.releaseAmbience(through: through)
+            finalizedSpeechRanges.removeAll { $0.upperBound <= through }
+            suppressedRanges.removeAll { $0.upperBound <= through }
+            unresolvedAudio.removeAll { $0.audioRange.upperBound <= through }
+            if let first = unresolvedAudio.first, first.audioRange.lowerBound < through {
+                let offset = through - first.audioRange.lowerBound
+                unresolvedAudio[0] = ContinuousAudioWindow(
+                    audioRange: through..<first.audioRange.upperBound,
+                    clip: AudioClip(samples: Array(first.clip.samples.dropFirst(offset)))
+                )
+            }
+            return true
+        }
+
+    }
+
+    private enum StreamCompletion {
+        case closed
+        case cancelled
+        case failed
+    }
+
+    private enum BatchError: Error {
+        case missingOrInvalidTranscript
+    }
+
+    private nonisolated static let sampleRate = 16_000
+    private let protection: MinutesProtection
+    private let recorder: any MinutesAudioCapturing
+    private let judge: Judge?
+    private let judgmentPrewarming: (@MainActor (Bool) -> Void)?
+    private let activityFactory: ActivityFactory?
+    private let now: () -> ContinuousClock.Instant
+    private let automaticUpdates: Bool
+    private var run: Run?
+    private var ticker: Task<Void, Never>?
+    private var recognition: Task<Void, Never>?
+    private var recognitionID: UUID?
+    private var judgment: Task<Void, Never>?
+    private var judgmentID: UUID?
+    var onReplayEvent: (@MainActor (ReplayEvent) -> Void)?
+    var observesReplayCandidateChurn = false
+    public var onChange: (@MainActor (Snapshot) -> Void)?
+
+    public convenience init(protection: MinutesProtection, judge: Judge? = nil) {
+        self.init(protection: protection, judge: judge, judgmentPrewarming: nil)
+    }
+
+    convenience init(protection: MinutesProtection, judge: Judge?,
+                     judgmentPrewarming: (@MainActor (Bool) -> Void)?) {
+        self.init(protection: protection, recorder: ContinuousRecorder(), judge: judge,
+                  now: { ContinuousClock().now }, automaticUpdates: true,
+                  activityFactory: { try SoundAnalysisMinutesVoiceActivity(onUpdate: $0, onFailure: $1) },
+                  judgmentPrewarming: judgmentPrewarming)
+    }
+
+    init(protection: MinutesProtection, recorder: any MinutesAudioCapturing, judge: Judge?,
+         now: @escaping () -> ContinuousClock.Instant, automaticUpdates: Bool = false,
+         activityFactory: ActivityFactory? = nil, judgmentPrewarming: (@MainActor (Bool) -> Void)? = nil) {
+        self.protection = protection
+        self.recorder = recorder
+        self.judge = judge
+        self.judgmentPrewarming = judgmentPrewarming
+        self.activityFactory = activityFactory
+        self.now = now
+        self.automaticUpdates = automaticUpdates
+        protection.onChange = { [weak self] state in self?.protectionChanged(state) }
+    }
+
+    deinit {
+        ticker?.cancel()
+        recognition?.cancel()
+        judgment?.cancel()
+    }
+
+    public var snapshot: Snapshot {
+        let allowed = protection.state.allowsRecording
+        let warning: MinutesStopPolicy.Warning?
+        if let run, run.stopReason == nil, case .warning(let current) = run.policy.state {
+            warning = current
+        } else {
+            warning = nil
+        }
+        return Snapshot(
+            isRecording: run != nil && run?.stopReason == nil,
+            isFinishing: run?.stopReason != nil && run?.finished == false,
+            allowsRecording: allowed,
+            startedAt: run?.policy.startedAt,
+            warning: allowed ? warning : nil,
+            stopReason: run?.stopReason,
+            stopFailure: allowed ? run?.stopFailure : nil,
+            destinationName: allowed ? run.map { _ in "アプリ内議事録" } : nil,
+            pendingCount: allowed ? (run?.session.pending.count ?? 0) : 0,
+            activityMonitoringDegraded: allowed && run?.stopReason == nil && run?.activityMonitoringDegraded == true,
+            draft: allowed ? run?.session.draft : nil,
+            hasRecovery: allowed && run.map(hasRecovery) == true,
+            hasRetainedContent: run.map(hasRecovery) == true,
+            hasUnrecognizedAudio: allowed && run?.retainedAudio.isEmpty == false,
+            judgmentFailed: allowed && run?.judgmentFailed == true
+        )
+    }
+
+    public func start(mode: MinutesConfirmation.Mode,
+                      transcriber: any Transcriber, language: String?) throws {
+        guard protection.state.allowsRecording else { throw StartError.protectionUnavailable }
+        guard mode != .contextual || judge != nil else { throw StartError.judgmentUnavailable }
+        guard recognition == nil, judgment == nil,
+              run.map({ $0.finished && !hasRecovery($0) }) ?? true else { throw StartError.sessionBusy }
+        let created = Run(transcriber: transcriber,
+                          language: language, mode: mode, now: now())
+        if observesReplayCandidateChurn { created.confirmation.observeReplayCandidates() }
+        run = created
+        do {
+            // Keep up to 10 seconds queued while the assembler or recognizer
+            // owns up to 20 seconds. The capture cap still applies while they wait.
+            try recorder.start(id: created.id, pendingSampleLimit: 160_000)
+        } catch {
+            created.starting = false
+            if created.protected || !protection.state.allowsRecording {
+                stopCapture(created, protected: true)
+                publish()
+            } else if recorder.status(id: created.id) != nil {
+                // The input tap can have admitted audio before startup failed.
+                beginStop(created, reason: .recognition, failure: .captureStartFailed)
+            } else {
+                run = nil
+            }
+            throw error
+        }
+        created.starting = false
+        guard !created.protected, protection.state.allowsRecording else {
+            stopCapture(created, protected: true)
+            publish()
+            throw StartError.protectionUnavailable
+        }
+        startVoiceActivity(created)
+        guard !created.protected, protection.state.allowsRecording else {
+            throw StartError.protectionUnavailable
+        }
+        if let streaming = transcriber as? any MinutesStreamingTranscriber {
+            startStreaming(streaming, run: created)
+        }
+        prewarmJudgment(for: created)
+        startTicker()
+        publish()
+    }
+
+    public func stop() {
+        guard let run, run.stopReason == nil else { return }
+        beginStop(run, reason: .manual)
+        update()
+    }
+
+    @discardableResult
+    public func setMode(_ mode: MinutesConfirmation.Mode) -> Bool {
+        guard mode != .contextual || judge != nil else { return false }
+        guard let run, run.stopReason == nil, protection.state.allowsRecording else { return true }
+        let changed = mode != run.confirmation.mode
+        if changed, judgment != nil {
+            run.judgmentInvalidated = true
+            // Keep the deadline while the cancelled task still occupies the judgment slot.
+            judgment?.cancel()
+        }
+        run.confirmation.setMode(mode)
+        if changed, mode != .contextual { judgmentPrewarming?(false) }
+        run.judgmentFailed = mode == .contextual && judgment != nil && run.judgmentTimedOut
+        confirmAvailable(run)
+        if changed { prewarmJudgment(for: run) }
+        publish()
+        return true
+    }
+
+    public func respond(_ response: MinutesStopPolicy.Response, to warning: MinutesStopPolicy.Warning) {
+        guard let run, run.stopReason == nil else { return }
+        let time = now()
+        let wasDisplayed = run.policy.state == .warning(warning)
+        validateActivityEvidence(run, at: time)
+        guard self.run === run, run.stopReason == nil else { publish(); return }
+        let state = run.policy.respond(response, to: warning, at: time)
+        if response == .stopNow, wasDisplayed, state == .recording, run.activityMonitoringDegraded {
+            // A tap on the current inactivity warning still honors explicit Stop
+            // when stale detector evidence has just withdrawn the warning.
+            applyPolicy(run.policy.stop(at: time), run: run)
+        } else {
+            applyPolicy(state, run: run)
+        }
+        publish()
+    }
+
+    var canRetryJudgment: Bool {
+        guard let run else { return false }
+        return run.stopReason == nil && run.judgmentFailed && protection.state.allowsRecording && judgment == nil
+    }
+
+    public func retryJudgment() {
+        guard canRetryJudgment, let run else { return }
+        run.judgmentFailed = false
+        run.confirmation.retryJudgment()
+        confirmAvailable(run)
+        publish()
+    }
+
+    /// The current in-app transcript, including while capture is active.
+    public var confirmedMinutes: String? {
+        guard protection.state.allowsRecording, let run,
+              !run.session.pending.isEmpty else { return nil }
+        return run.session.pending.map(\.text).joined()
+    }
+
+    public func recovery() -> Recovery? {
+        guard let run, protection.state.allowsRecording, run.finished, hasRecovery(run) else { return nil }
+        preserveRecorderAudio(run)
+        return Recovery(
+            pending: run.session.pending.map(\.text),
+            draft: run.session.draft,
+            audio: run.retainedAudio
+        )
+    }
+
+    @discardableResult
+    public func discardRecovery() -> Bool {
+        guard let run, protection.state.allowsRecording, run.finished else { return false }
+        preserveRecorderAudio(run)
+        recognition?.cancel()
+        judgment?.cancel()
+        // Active slots remain occupied until their operations actually return.
+        self.run = nil
+        stopTicker()
+        publish()
+        return true
+    }
+
+    private func hasRecovery(_ run: Run) -> Bool {
+        !run.session.pending.isEmpty || run.session.draft != nil ||
+            !run.retainedAudio.isEmpty || run.processing != nil ||
+            run.stream?.unresolvedAudio.isEmpty == false ||
+            (run.finished && (recorder.status(id: run.id)?.pendingSampleCount ?? 0) > 0)
+    }
+
+    private func publish() { onChange?(snapshot) }
+
+    private func startTicker() {
+        guard automaticUpdates, ticker == nil else { return }
+        ticker = Task { [weak self] in
+            while !Task.isCancelled {
+                self?.update()
+                do { try await Task.sleep(for: .milliseconds(100)) }
+                catch { return }
+            }
+        }
+    }
+
+    private func stopTicker() {
+        ticker?.cancel()
+        ticker = nil
+    }
+
+    func update() {
+        guard let run, protection.state.allowsRecording else { return }
+        var now = now()
+        if run.stopReason == nil {
+            validateActivityEvidence(run, at: now)
+            applyPolicy(run.policy.advance(to: now), run: run)
+        }
+        if let deadline = run.processingDeadline, now >= deadline {
+            beginStop(run, reason: .recognition, failure: .batchTimeout)
+            finishWithoutFurtherRecognition(run)
+        }
+        if let deadline = run.judgmentDeadline, now >= deadline {
+            run.judgmentDeadline = nil
+            run.judgmentTimedOut = true
+            run.judgmentFailed = run.confirmation.mode == .contextual
+            if let judgmentID { onReplayEvent?(.judgmentDeadline(id: judgmentID, at: now)) }
+            judgment?.cancel()
+        }
+        if run.stopReason == nil {
+            feedVoiceActivity(run, at: now)
+            now = self.now()
+            validateActivityEvidence(run, at: now)
+            applyPolicy(run.policy.advance(to: now), run: run)
+            if let status = recorder.status(id: run.id), run.stopReason == nil {
+                if status.capacityReached {
+                    beginStop(run, reason: .capacity, failure: .captureBacklog)
+                } else if status.captureFailed {
+                    beginStop(run, reason: .recognition, failure: .captureFailed)
+                }
+            }
+        }
+
+        guard self.run === run, protection.state.allowsRecording else { return }
+        if !run.finished {
+            if let stream = run.stream {
+                processStreaming(run, stream: stream, at: now)
+            } else {
+                processAudio(run)
+            }
+        }
+        if run.finished {
+            stopTicker()
+        }
+        publish()
+    }
+
+    private func startStreaming(_ transcriber: any MinutesStreamingTranscriber, run: Run, baseOffset: Int = 0) {
+        let (clips, input) = AsyncStream<AudioClip>.makeStream(bufferingPolicy: .bufferingOldest(100))
+        let stream = StreamingRun(input: input, baseOffset: baseOffset,
+                                  needsQuietRotation: transcriber.needsQuietRotation)
+        run.stream = stream
+        let ticket = UUID()
+        let language = run.language
+        recognitionID = ticket
+        recognition = Task { [weak self, weak run] in
+            let completion: StreamCompletion
+            do {
+                try Task.checkCancellation()
+                try await transcriber.transcribeMinutes(clips, language: language) { [weak self, weak run] update in
+                    guard let run else { return }
+                    self?.receivedStreamUpdate(update, run: run, stream: stream)
+                }
+                completion = .closed
+            } catch is CancellationError {
+                completion = .cancelled
+            } catch {
+                completion = .failed
+            }
+            guard let self, self.releaseRecognition(ticket), let run else { return }
+            self.streamFinished(run, stream: stream, completion: completion)
+        }
+    }
+
+    private func releaseRecognition(_ ticket: UUID) -> Bool {
+        guard recognitionID == ticket else { return false }
+        recognitionID = nil
+        recognition = nil
+        return true
+    }
+
+    private func processStreaming(_ run: Run, stream: StreamingRun, at now: ContinuousClock.Instant) {
+        if stream.completed {
+            finish(run)
+            return
+        }
+        if let deadline = stream.inputDeadline {
+            guard now >= deadline else { return }
+            guard stream.rotating, run.stopReason == nil,
+                  !stream.cancellingTimedOutRotation else {
+                stopWithRecovery(run, reason: .recognition, failure: .streamCloseTimeout)
+                return
+            }
+            // Wait for cancellation to drain before replacing the analyzer.
+            // The existing recorder backlog limit still applies.
+            stream.cancellingTimedOutRotation = true
+            stream.inputDeadline = now.advanced(by: .seconds(2))
+            guard applyStreamCandidate(stable: run.pieces, volatile: nil, run: run, stream: stream) else { return }
+            updateDraft(run)
+            recognition?.cancel()
+            return
+        }
+        guard let status = recorder.status(id: run.id) else { return }
+        let draining = run.stopReason != nil && !status.isRecording
+        // Catch up after a late UI tick. Use 20 ms input near the rotation
+        // limit so a boundary can close before the next word is submitted.
+        for _ in 0..<10 {
+            guard let current = recorder.status(id: run.id) else { break }
+            let room = MinutesAudioAssembler.sampleLimit - stream.unresolvedSampleCount
+            if room <= 0, current.pendingSampleCount > 0 {
+                stopWithRecovery(run, reason: .capacity, failure: .streamUnresolvedLimit)
+                return
+            }
+            let windowSize = stream.rotationFrameSize ?? Self.sampleRate / 10
+            let fetchLimit = min(windowSize, room, recognitionAllowance(for: run, status: current))
+            guard fetchLimit > 0, draining || current.pendingSampleCount >= fetchLimit,
+                  let window = recorder.drain(id: run.id, maxSamples: fetchLimit) else { break }
+            stream.unresolvedAudio.append(window)
+            let clip: AudioClip
+            let classifiedNonSpeech = isConfidentQuiet(window.audioRange, in: run)
+            run.observeAmbience(window)
+            if classifiedNonSpeech {
+                stream.suppressedRanges.append(window.audioRange)
+                clip = AudioClip(samples: [Float](repeating: 0, count: window.audioRange.count))
+            } else {
+                clip = window.clip
+            }
+            guard window.audioRange.lowerBound == stream.submittedThrough else {
+                stopWithRecovery(run, reason: .recognition, failure: .streamInputDiscontinuity)
+                return
+            }
+            stream.submittedThrough = window.audioRange.upperBound
+            switch stream.input.yield(clip) {
+            case .enqueued:
+                let acousticPause = stream.unresolvedSampleCount >= 12 * Self.sampleRate ? 2_400 : 4_800
+                if !draining, stream.shouldRotate(after: clip, minimumQuietSamples: acousticPause) {
+                    stream.rotating = true
+                    closeStreamInput(stream, at: now)
+                    return
+                }
+            case .dropped:
+                stopWithRecovery(run, reason: .capacity, failure: .streamInputBacklog)
+                return
+            case .terminated:
+                stopWithRecovery(run, reason: .recognition, failure: .streamInputTerminated)
+                return
+            @unknown default:
+                stopWithRecovery(run, reason: .recognition, failure: .streamInputTerminated)
+                return
+            }
+        }
+        if !run.finished, draining, recorder.status(id: run.id)?.pendingSampleCount == 0 {
+            closeStreamInput(stream, at: now)
+        }
+    }
+
+    private func closeStreamInput(_ stream: StreamingRun, at now: ContinuousClock.Instant) {
+        stream.inputDeadline = now.advanced(by: .seconds(4))
+        stream.input.finish()
+    }
+
+    private func receivedStreamUpdate(_ update: MinutesStreamingUpdate, run: Run, stream: StreamingRun) {
+        guard self.run === run, run.stream === stream, !run.protected, !run.finished,
+              !stream.cancellingTimedOutRotation,
+              protection.state.allowsRecording, update.revision > stream.latestRevision else { return }
+        stream.latestRevision = update.revision
+        if let local = update.piece {
+            let localRange = local.audioRange
+            guard localRange.lowerBound >= 0,
+                  localRange.upperBound <= stream.submittedThrough - stream.baseOffset else {
+                stopWithRecovery(run, reason: .recognition, failure: .streamInvalidPiece)
+                return
+            }
+            let translated =
+                (stream.baseOffset + localRange.lowerBound)..<(stream.baseOffset + localRange.upperBound)
+            let range: Range<Int>
+            if update.isPhraseFinal, let envelope = stream.speechEnvelope, translated.overlaps(envelope) {
+                range = max(translated.lowerBound, envelope.lowerBound)..<min(translated.upperBound, envelope.upperBound)
+            } else {
+                range = translated
+            }
+            let piece = MinutesConfirmation.Piece(audioRange: range, text: local.text)
+            let precedingEnd = run.pieces.last?.audioRange.upperBound ?? run.lastQueuedEnd
+            guard !range.isEmpty, range.lowerBound >= precedingEnd,
+                  range.upperBound <= stream.submittedThrough,
+                  !piece.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                stopWithRecovery(run, reason: .recognition, failure: .streamInvalidPiece)
+                return
+            }
+            var stable = run.pieces
+            if update.isPhraseFinal { stable.append(piece) }
+            let volatile = update.isPhraseFinal ? nil : piece
+            guard applyStreamCandidate(stable: stable, volatile: volatile, run: run, stream: stream) else { return }
+            if update.isPhraseFinal { stream.finalizedSpeechRanges.append(translated) }
+        } else if update.isPhraseFinal, stream.volatilePiece != nil {
+            guard applyStreamCandidate(stable: run.pieces, volatile: nil, run: run, stream: stream) else { return }
+        }
+        if let processed = update.processedThrough {
+            guard (0...(stream.submittedThrough - stream.baseOffset)).contains(processed) else {
+                stopWithRecovery(run, reason: .recognition, failure: .streamInvalidProgress)
+                return
+            }
+            stream.processedThrough = max(stream.processedThrough, stream.baseOffset + processed)
+            guard stream.releaseFinalizedAudio(in: run) else {
+                stopWithRecovery(run, reason: .recoveryCapacity,
+                                 failure: .recoveryAudioLimit)
+                return
+            }
+            run.frontier = max(run.frontier, stream.processedThrough)
+        }
+        confirmAvailable(run)
+        publish()
+    }
+
+    private func applyStreamCandidate(stable: [MinutesConfirmation.Piece], volatile: MinutesConfirmation.Piece?,
+                                      run: Run, stream: StreamingRun) -> Bool {
+        let candidate = stable + (volatile.map { [$0] } ?? [])
+        run.revision += 1
+        switch run.confirmation.replaceCandidate(candidate, stableCount: stable.count, revision: run.revision) {
+        case .accepted:
+            run.pieces = stable
+            stream.volatilePiece = volatile
+            if let reason = run.confirmation.replayInvalidation, let judgmentID {
+                observeReplayInvalidation(reason, id: judgmentID, for: run, at: now())
+            }
+            return true
+        case .capacityExceeded:
+            stopWithRecovery(run, reason: .capacity, failure: .candidateTooLarge)
+        case .invalid:
+            stopWithRecovery(run, reason: .recognition, failure: .streamInvalidCandidate)
+        }
+        return false
+    }
+
+    private func streamFinished(_ run: Run, stream: StreamingRun, completion: StreamCompletion) {
+        guard self.run === run, run.stream === stream else { return }
+        guard !run.protected, !run.finished, protection.state.allowsRecording else { return }
+        if stream.cancellingTimedOutRotation {
+            finishTimedOutRotation(run, stream: stream, completion: completion)
+            return
+        }
+        stream.completed = true
+        guard completion == .closed, stream.inputDeadline != nil else {
+            let failure: StopFailure = completion == .closed ? .streamEndedEarly : .streamFailed
+            stopWithRecovery(run, reason: .recognition, failure: failure)
+            return
+        }
+        if stream.rotating {
+            // A successful close may retract a tentative phrase without a final
+            // replacement. Keep its audio and remove only the tentative text.
+            if stream.submittedThrough == stream.processedThrough,
+               stream.volatilePiece != nil {
+                guard applyStreamCandidate(stable: run.pieces, volatile: nil, run: run, stream: stream) else { return }
+                guard run.preserveGaps(stream.unresolvedAudio) else {
+                    stopWithRecovery(run, reason: .recoveryCapacity, failure: .recoveryAudioLimit)
+                    return
+                }
+                stream.unresolvedAudio.removeAll()
+            }
+            guard stream.submittedThrough == stream.processedThrough, stream.unresolvedAudio.isEmpty,
+                  let transcriber = run.transcriber as? any MinutesStreamingTranscriber else {
+                stopWithRecovery(run, reason: .recognition, failure: .streamRotationIncomplete)
+                return
+            }
+            if run.stopReason == nil || (recorder.status(id: run.id)?.pendingSampleCount ?? 0) > 0 {
+                startStreaming(transcriber, run: run, baseOffset: stream.submittedThrough)
+                publish()
+                return
+            }
+        }
+        // Keep unfinalized input for recovery when a normal close ends
+        // without an authoritative watermark.
+        run.retainedAudio.append(contentsOf: stream.unresolvedAudio)
+        stream.unresolvedAudio.removeAll()
+        finish(run)
+        publish()
+    }
+
+    private func finishTimedOutRotation(_ run: Run, stream: StreamingRun, completion: StreamCompletion) {
+        guard completion != .failed else {
+            stopWithRecovery(run, reason: .recognition, failure: .streamFailed)
+            return
+        }
+        let instant = now()
+        if run.stopReason == nil {
+            validateActivityEvidence(run, at: instant)
+            applyPolicy(run.policy.advance(to: instant), run: run)
+        }
+        guard self.run === run, !run.protected, !run.finished, protection.state.allowsRecording else { return }
+        guard run.stopReason == nil, let deadline = stream.inputDeadline, instant < deadline,
+              let status = recorder.status(id: run.id), status.isRecording,
+              let transcriber = run.transcriber as? any MinutesStreamingTranscriber else {
+            stopWithRecovery(run, reason: .recognition, failure: .streamCloseTimeout)
+            return
+        }
+        if status.capacityReached {
+            stopWithRecovery(run, reason: .capacity, failure: .captureBacklog)
+            return
+        }
+        if status.captureFailed {
+            stopWithRecovery(run, reason: .recognition, failure: .captureFailed)
+            return
+        }
+        // Final pieces stay intact. Audio still owned by the old analyzer
+        // goes to recovery, and only unsent audio reaches the new analyzer.
+        guard run.preserveGaps(stream.unresolvedAudio) else {
+            stopWithRecovery(run, reason: .recoveryCapacity, failure: .recoveryAudioLimit)
+            return
+        }
+        stream.unresolvedAudio.removeAll()
+        startStreaming(transcriber, run: run, baseOffset: stream.submittedThrough)
+        publish()
+    }
+
+    private func stopWithRecovery(_ run: Run, reason: StopReason, failure: StopFailure? = nil) {
+        beginStop(run, reason: reason, failure: failure)
+        finishWithoutFurtherRecognition(run)
+        publish()
+    }
+
+    private func recognitionAllowance(for run: Run, status: ContinuousRecordingStatus) -> Int {
+        guard run.activity != nil else { return Int.max }
+        // A callback may append samples between the activity peek and the
+        // recognition drain. Keep them for the next activity submission.
+        let recognitionOffset = status.capturedThrough - status.pendingSampleCount
+        var through = run.activitySubmittedThrough
+        if let quiet = run.confidentNonSpeech,
+           recognitionOffset >= quiet.lowerBound + Self.sampleRate {
+            // Delay only the interior of sustained non-speech. A new speech or
+            // uncertain observation immediately releases the pending raw samples.
+            through = quiet.upperBound - Self.sampleRate / 2
+        }
+        return max(0, through - recognitionOffset)
+    }
+
+    private func isConfidentQuiet(_ range: Range<Int>, in run: Run) -> Bool {
+        guard let quiet = run.confidentNonSpeech else { return false }
+        return range.lowerBound >= quiet.lowerBound + Self.sampleRate &&
+            range.upperBound <= quiet.upperBound - Self.sampleRate / 2
+    }
+
+    private func processAudio(_ run: Run) {
+        guard let status = recorder.status(id: run.id) else { return }
+        let draining = run.stopReason != nil && !status.isRecording
+        let fetchLimit = min(Self.sampleRate, run.assembler.availableRoom,
+                             recognitionAllowance(for: run, status: status))
+        if fetchLimit > 0, (draining || status.pendingSampleCount >= fetchLimit),
+           let window = recorder.drain(id: run.id, maxSamples: fetchLimit) {
+            let classifiedNonSpeech = isConfidentQuiet(window.audioRange, in: run)
+            run.observeAmbience(window)
+            run.assembler.append(window, confirmedQuiet: classifiedNonSpeech)
+        }
+        // Keep the recorder queue draining into the bounded assembler while
+        // the current clip is transcribed. Start only one recognition at a time.
+        guard recognition == nil, run.processing == nil else { return }
+        let inputEnded = draining && recorder.status(id: run.id)?.pendingSampleCount == 0
+        switch run.assembler.next(final: inputEnded) {
+        case .utterance(let window, let speech, let masked):
+            recognize(window, speech: speech, masked: masked, in: run)
+        case .skipped(let window):
+            let gaps = MinutesAudioCoverage.uncoveredSound(in: window.audioRange, windows: [window],
+                                                           covered: run.corroboratedAmbience)
+            guard run.preserveGaps(gaps) else {
+                // This prefix has already left the assembler. Keep its source
+                // audio once before the stop path collects the remaining tail.
+                run.retainedAudio.append(contentsOf: gaps)
+                stopWithRecovery(run, reason: .recoveryCapacity,
+                                 failure: .recoveryAudioLimit)
+                return
+            }
+            run.releaseAmbience(through: window.audioRange.upperBound)
+            run.frontier = window.audioRange.upperBound
+            confirmAvailable(run)
+            if inputEnded && run.assembler.isEmpty { finish(run) }
+        case .waiting:
+            if inputEnded { finish(run) }
+        case .unresolved:
+            beginStop(run, reason: .capacity, failure: .assemblerLimit)
+            finishWithoutFurtherRecognition(run)
+        }
+    }
+
+    private func recognize(_ window: ContinuousAudioWindow, speech: Range<Int>, masked: [Range<Int>], in run: Run) {
+        run.processing = window
+        run.processingDeadline = now().advanced(by: .seconds(12))
+        let transcriber = run.transcriber
+        let language = run.language
+        let ticket = UUID()
+        recognitionID = ticket
+        recognition = Task { [weak self, weak run] in
+            let result: Result<MinutesTimedResult, Error>
+            do {
+                try Task.checkCancellation()
+                if let timed = transcriber as? any MinutesTimedTranscriber {
+                    let local = try await timed.transcribeAligned(window.clip, language: language)
+                    result = .success(try Self.sessionAlignment(local, window: window))
+                } else {
+                    let text = try await transcriber.transcribe(window.clip, language: language)
+                    let usable = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !usable.isEmpty else { throw BatchError.missingOrInvalidTranscript }
+                    result = .success(.init(pieces: [.init(audioRange: speech, text: usable)]))
+                }
+            } catch {
+                result = .failure(error)
+            }
+            guard let self, self.releaseRecognition(ticket), let run else { return }
+            self.recognized(result, run: run, window: window, masked: masked)
+        }
+    }
+
+    private static func sessionAlignment(
+        _ local: MinutesTimedResult, window: ContinuousAudioWindow
+    ) throws -> MinutesTimedResult {
+        guard local.pieces.isEmpty == local.alignedSpeech.isEmpty else { throw BatchError.missingOrInvalidTranscript }
+        let start = window.audioRange.lowerBound
+        var end = 0
+        let pieces = try local.pieces.map { piece -> MinutesConfirmation.Piece in
+            let range = piece.audioRange
+            guard !range.isEmpty, range.lowerBound >= end, range.upperBound <= window.clip.samples.count,
+                  !piece.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw BatchError.missingOrInvalidTranscript
+            }
+            end = range.upperBound
+            return .init(audioRange: (start + range.lowerBound)..<(start + range.upperBound), text: piece.text)
+        }
+        end = 0
+        let alignedSpeech = try local.alignedSpeech.map { range in
+            guard !range.isEmpty, range.lowerBound >= end, range.upperBound <= window.clip.samples.count else {
+                throw BatchError.missingOrInvalidTranscript
+            }
+            end = range.upperBound
+            return (start + range.lowerBound)..<(start + range.upperBound)
+        }
+        return MinutesTimedResult(pieces: pieces, alignedSpeech: alignedSpeech)
+    }
+
+    private func recognized(_ result: Result<MinutesTimedResult, Error>, run: Run,
+                            window: ContinuousAudioWindow, masked: [Range<Int>]) {
+        guard self.run === run else { return }
+        guard !run.protected, !run.finished, protection.state.allowsRecording else { return }
+        if let deadline = run.processingDeadline, now() >= deadline {
+            stopWithRecovery(run, reason: .recognition, failure: .batchTimeout)
+            return
+        }
+        // A missing alignment is confined to this batch. Preserve the entire clip
+        // without inventing text or timestamps, and let the next batch proceed.
+        let missingAlignment: Bool
+        switch result {
+        case .success(let batch): missingAlignment = batch.pieces.isEmpty
+        case .failure(let error): missingAlignment = error is WhisperKitTranscriber.TimingFailure
+        }
+        if missingAlignment {
+            guard run.preserveGaps([window]) else {
+                stopWithRecovery(run, reason: .recoveryCapacity, failure: .recoveryAudioLimit)
+                return
+            }
+            run.releaseAmbience(through: window.audioRange.upperBound)
+            run.processing = nil
+            run.processingDeadline = nil
+            publish()
+            return
+        }
+        guard case .success(let batch) = result, !batch.pieces.isEmpty else {
+            let failure: StopFailure
+            if case .failure(let error) = result, !missingAlignment, !(error is BatchError) {
+                failure = .batchFailed
+            } else {
+                failure = .batchInvalidTranscript
+            }
+            stopWithRecovery(run, reason: .recognition, failure: failure)
+            return
+        }
+
+        let candidate = run.pieces + batch.pieces
+        run.revision += 1
+        switch run.confirmation.replaceCandidate(candidate, stableCount: candidate.count, revision: run.revision) {
+        case .accepted:
+            break
+        case .invalid:
+            stopWithRecovery(run, reason: .capacity, failure: .batchInvalidCandidate)
+            return
+        case .capacityExceeded:
+            stopWithRecovery(run, reason: .capacity, failure: .candidateTooLarge)
+            return
+        }
+        let coverage = MinutesAudioCoverage.excluding(masked, from: batch.alignedSpeech)
+        let gaps = MinutesAudioCoverage.uncoveredSound(in: window.audioRange, windows: [window],
+                                                        covered: coverage + run.corroboratedAmbience)
+        guard run.preserveGaps(gaps, alignedSpeech: coverage) else {
+            stopWithRecovery(run, reason: .recoveryCapacity,
+                                 failure: .recoveryAudioLimit)
+            return
+        }
+        run.releaseAmbience(through: window.audioRange.upperBound)
+        run.processing = nil
+        run.processingDeadline = nil
+        run.pieces = candidate
+        run.frontier = window.audioRange.upperBound
+        confirmAvailable(run)
+        publish()
+    }
+
+    private func confirmAvailable(_ run: Run, final: Bool = false) {
+        guard !run.protected, !run.finished else { return }
+        switch run.confirmation.mode {
+        case .silence:
+            var rejected = false
+            run.confirmation.confirmSilence(through: run.frontier, final: final) { text, range in
+                let accepted = run.enqueue(text, range: range)
+                rejected = !accepted
+                return accepted
+            }
+            updateDraft(run)
+            if rejected {
+                beginStop(run, reason: .capacity, failure: .confirmedOutputRejected)
+                finishWithoutFurtherRecognition(run)
+            }
+        case .contextual:
+            updateDraft(run)
+            if let observe = onReplayEvent, run.replayStableHead != run.pieces.first {
+                run.replayStableHead = run.pieces.first
+                observe(.stableHead(run.replayStableHead?.audioRange, at: now()))
+            }
+            guard judgment == nil, let judge else { return }
+            if final {
+                guard !run.finalJudgmentRequested else { return }
+                run.confirmation.retryJudgment()
+            } else {
+                // Leave the final recognition results to the one judgment at EOF.
+                guard run.stopReason == nil else { return }
+                // Retry failed inference only on new stable speech, never on a timer.
+                if run.judgmentFailed,
+                   (run.pieces.last?.audioRange.upperBound ?? 0) > run.lastJudgedEnd {
+                    run.judgmentFailed = false
+                    run.confirmation.retryJudgment()
+                }
+                guard !run.judgmentFailed else { return }
+            }
+            guard let request = run.confirmation.beginJudgment() else { return }
+            if final {
+                run.finalJudgmentRequested = true
+                run.judgmentFailed = false
+            }
+            run.lastJudgedEnd = run.pieces.last?.audioRange.upperBound ?? 0
+            let started = now()
+            let deadline = started.advanced(by: .seconds(MinutesJudge.timeoutSeconds))
+            run.judgmentDeadline = deadline
+            run.judgmentTimedOut = false
+            let ticket = UUID()
+            judgmentID = ticket
+            run.replayInvalidationReported = false
+            if let observe = onReplayEvent, let first = request.pieces.first,
+               let last = request.pieces.prefix(request.stableCount).last {
+                run.replayRequestCount += 1
+                observe(.judgmentStarted(id: ticket, sequence: run.replayRequestCount, revision: request.revision,
+                                         final: final, stable: first.audioRange.lowerBound..<last.audioRange.upperBound,
+                                         at: started, deadline: deadline))
+            }
+            judgment = Task { [weak self, weak run] in
+                let result: Result<MinutesConfirmation.Decision, Error>
+                do {
+                    try Task.checkCancellation()
+                    result = .success(try await judge(request))
+                } catch {
+                    result = .failure(error)
+                }
+                guard let self, self.releaseJudgment(ticket), let run else { return }
+                self.judged(result, request: request, ticket: ticket, run: run)
+            }
+        }
+    }
+
+    private func releaseJudgment(_ ticket: UUID) -> Bool {
+        guard judgmentID == ticket else { return false }
+        judgmentID = nil
+        judgment = nil
+        return true
+    }
+
+    private func judged(_ result: Result<MinutesConfirmation.Decision, Error>,
+                        request: MinutesConfirmation.Request, ticket: UUID, run: Run) {
+        guard self.run === run else { return }
+        let returned = now()
+        let expired = run.judgmentTimedOut || run.judgmentDeadline.map { returned >= $0 } == true
+        run.judgmentDeadline = nil
+        guard !run.protected, !run.finished, protection.state.allowsRecording else {
+            onReplayEvent?(.judgmentResolved(id: ticket, outcome: expired ? .timedOut : .stale, at: returned))
+            return
+        }
+        if run.judgmentInvalidated {
+            onReplayEvent?(.judgmentResolved(id: ticket, outcome: .stale, at: returned))
+            run.judgmentInvalidated = false
+            run.confirmation.abandon(request)
+            run.judgmentFailed = false
+            confirmAvailable(run)
+            prewarmJudgment(for: run)
+            publish()
+            return
+        }
+        if expired {
+            onReplayEvent?(.judgmentResolved(id: ticket, outcome: .timedOut, at: returned))
+            run.confirmation.abandon(request)
+            run.judgmentFailed = true
+            // A stable update may have arrived while the old task occupied
+            // the slot. Reuse the normal live retry guard after it drains.
+            confirmAvailable(run)
+            prewarmJudgment(for: run)
+            publish()
+            return
+        }
+        switch result {
+        case .failure(let error):
+            run.confirmation.abandon(request)
+            run.judgmentFailed = true
+            onReplayEvent?(.judgmentResolved(id: ticket, outcome: error is CancellationError ? .cancelled : .error,
+                                             at: returned))
+        case .success(let decision):
+            if observesReplayCandidateChurn, let reason = run.confirmation.replayInvalidation(for: decision) {
+                observeReplayInvalidation(reason, id: ticket, for: run, at: returned)
+            }
+            let resolution = run.confirmation.resolve(request, decision: decision) { text, range in
+                let accepted = run.enqueue(text, range: range)
+                if accepted { onReplayEvent?(.confirmed(id: ticket, range: range, at: now())) }
+                return accepted
+            }
+            let outcome: ReplayEvent.JudgmentOutcome
+            switch resolution {
+            case .waiting: outcome = .waiting
+            case .queued: outcome = .queued
+            case .stale: outcome = .stale
+            case .queueRejected: outcome = .queueRejected
+            }
+            onReplayEvent?(.judgmentResolved(id: ticket, outcome: outcome, at: returned))
+            if resolution == .queueRejected {
+                beginStop(run, reason: .capacity, failure: .confirmedOutputRejected)
+                finishWithoutFurtherRecognition(run)
+            }
+        }
+        updateDraft(run)
+        confirmAvailable(run)
+        prewarmJudgment(for: run)
+        publish()
+    }
+
+    private func observeReplayInvalidation(_ reason: MinutesConfirmation.ReplayInvalidation, id: UUID,
+                                           for run: Run, at instant: ContinuousClock.Instant) {
+        guard !run.replayInvalidationReported, let onReplayEvent else { return }
+        run.replayInvalidationReported = true
+        onReplayEvent(.judgmentInvalidated(id: id, reason: reason, at: instant))
+    }
+
+    private func prewarmJudgment(for run: Run) {
+        guard run.stopReason == nil, !run.protected, protection.state.allowsRecording,
+              run.confirmation.mode == .contextual, judgment == nil else { return }
+        judgmentPrewarming?(true)
+    }
+
+    private func updateDraft(_ run: Run) {
+        run.pieces.removeAll { $0.audioRange.upperBound <= run.lastQueuedEnd }
+        run.session.setDraft(run.confirmation.draft)
+    }
+
+    private func beginStop(_ run: Run, reason: StopReason, failure: StopFailure? = nil) {
+        if run.stopFailure == nil, !run.protected {
+            run.stopFailure = failure ?? (recorder.status(id: run.id)?.captureFailed == true ? .captureFailed : nil)
+        }
+        guard run.stopReason == nil else { return }
+        run.stopReason = reason
+        stopCapture(run, protected: false)
+        if run.stopFailure == nil, !run.protected, recorder.status(id: run.id)?.captureFailed == true {
+            run.stopFailure = .captureFailed
+        }
+        judgmentPrewarming?(false)
+        stopVoiceActivity(run)
+        if let deadline = run.processingDeadline {
+            run.processingDeadline = min(deadline, now().advanced(by: .seconds(4)))
+        }
+        if !run.protected { startTicker() }
+    }
+
+    private func stopCapture(_ run: Run, protected: Bool) {
+        guard !run.captureStopRequested else { return }
+        run.captureStopRequested = true
+        recorder.stop(id: run.id, protected: protected)
+    }
+
+    private func observeRecognitionEnd(_ end: ReplayEvent.RecognitionEnd, for run: Run) {
+        guard let observe = onReplayEvent, !run.replayRecognitionReported else { return }
+        run.replayRecognitionReported = true
+        observe(.recognitionEnded(end))
+    }
+
+    private func finish(_ run: Run) {
+        observeRecognitionEnd(.normal, for: run)
+        confirmAvailable(run, final: true)
+        if run.confirmation.mode == .contextual, run.judgmentDeadline != nil, !run.judgmentFailed { return }
+        if run.confirmation.mode == .contextual, judgment != nil, run.judgmentTimedOut,
+           !run.pieces.isEmpty { run.judgmentFailed = true }
+        run.session.closeConfirmation()
+        run.finished = true
+        if let diagnostics = run.confirmation.replayCandidateDiagnostics {
+            onReplayEvent?(.candidateDiagnostics(diagnostics))
+        }
+        onReplayEvent?(.finished(stableCandidate: !run.pieces.isEmpty,
+                                 volatileCandidate: run.stream?.volatilePiece != nil))
+    }
+
+    private func finishWithoutFurtherRecognition(_ run: Run) {
+        observeRecognitionEnd(run.protected ? .protection : .recovery, for: run)
+        if let processing = run.processing {
+            run.retainedAudio.append(processing)
+            run.processing = nil
+            recognition?.cancel()
+        }
+        run.processingDeadline = nil
+        if let stream = run.stream {
+            stream.input.finish()
+            recognition?.cancel()
+            run.retainedAudio.append(contentsOf: stream.unresolvedAudio)
+            stream.unresolvedAudio.removeAll()
+        }
+        if let unresolved = run.assembler.takeUnresolved() {
+            run.retainedAudio.append(unresolved)
+        }
+        run.session.closeConfirmation()
+        run.finished = true
+    }
+
+    private func preserveRecorderAudio(_ run: Run) {
+        while let window = recorder.drain(id: run.id, maxSamples: Self.sampleRate) {
+            run.retainedAudio.append(window)
+        }
+    }
+
+    private func protectionChanged(_ state: MinutesProtection.State) {
+        if !state.allowsRecording, let run {
+            recorder.sealForProtection(id: run.id)
+            run.protected = true
+            if !run.finished {
+                run.stopReason = .protection
+                run.stopFailure = nil
+            }
+            // A synchronous protection callback can run inside start. Invalidate
+            // the reservation now and close any late grant immediately on return.
+            if !run.starting { stopCapture(run, protected: true) }
+            judgmentPrewarming?(false)
+            stopVoiceActivity(run)
+            recognition?.cancel()
+            judgment?.cancel()
+            finishWithoutFurtherRecognition(run)
+            stopTicker()
+        }
+        publish()
+    }
+
+    private func startVoiceActivity(_ run: Run) {
+        guard protection.state.allowsRecording else { return }
+        guard let activityFactory else {
+            suspendInactivity(run, at: now())
+            return
+        }
+        let detector = try? activityFactory({ [weak self, weak run] update in
+            guard let run else { return }
+            self?.receivedVoiceActivity(update, run: run)
+        }, { [weak self, weak run] in
+            guard let run else { return }
+            self?.voiceActivityFailed(run)
+        })
+        if run.stopReason == nil, protection.state.allowsRecording {
+            run.activity = detector
+            if detector == nil { suspendInactivity(run, at: now()) }
+        } else {
+            detector?.cancel()
+        }
+    }
+
+    private func validateActivityEvidence(_ run: Run, at time: ContinuousClock.Instant) {
+        guard run.stopReason == nil, run.activity != nil, protection.state.allowsRecording else { return }
+        expireActivityEvidence(run, at: time)
+        guard run.stopReason == nil else { return }
+        if let status = recorder.status(id: run.id),
+           run.activitySubmittedThrough < status.capturedThrough - status.pendingSampleCount {
+            voiceActivityFailed(run)
+            return
+        }
+        if let previous = run.lastActivitySubmission,
+           run.activityClassifiedThrough < run.activitySubmittedThrough,
+           time - previous > .seconds(1) {
+            voiceActivityFailed(run)
+        }
+    }
+
+    private func feedVoiceActivity(_ run: Run, at time: ContinuousClock.Instant) {
+        guard let activity = run.activity, run.stopReason == nil, protection.state.allowsRecording else { return }
+        guard let audio = recorder.peek(id: run.id, from: run.activitySubmittedThrough,
+                                        maxSamples: Self.sampleRate) else { return }
+        guard self.run === run, run.stopReason == nil, run.activity != nil, protection.state.allowsRecording else { return }
+        guard audio.audioRange.lowerBound == run.activitySubmittedThrough else {
+            voiceActivityFailed(run)
+            return
+        }
+        run.activitySubmittedThrough = audio.audioRange.upperBound
+        run.lastActivitySubmission = time
+        do {
+            try activity.submit(audio)
+        } catch {
+            voiceActivityFailed(run)
+        }
+    }
+
+    private func receivedVoiceActivity(_ update: MinutesVoiceActivityUpdate, run: Run) {
+        guard self.run === run, run.activity != nil, run.stopReason == nil,
+              protection.state.allowsRecording,
+              let submittedAt = run.lastActivitySubmission,
+              update.audioRange.lowerBound >= 0, !update.audioRange.isEmpty,
+              update.audioRange.upperBound > run.activityClassifiedThrough,
+              update.audioRange.upperBound <= run.activitySubmittedThrough else { return }
+        run.activityClassifiedThrough = update.audioRange.upperBound
+        let observedAt = now()
+        expireActivityEvidence(run, at: observedAt)
+        guard run.stopReason == nil,
+              observedAt - submittedAt <= .seconds(1),
+              let capturedThrough = recorder.status(id: run.id)?.capturedThrough,
+              capturedThrough - update.audioRange.upperBound <= Self.sampleRate else { return }
+
+        let speaking: Bool
+        switch update.state {
+        case .speech: speaking = true
+        case .nonSpeech: speaking = false
+        case .unknown:
+            suspendInactivity(run, at: observedAt)
+            publish()
+            return
+        }
+        if let previous = run.qualifiedActivityThrough, update.audioRange.lowerBound > previous {
+            suspendInactivity(run, at: observedAt)
+        }
+        guard run.stopReason == nil else { return }
+        if update.confidentlyNonSpeech, update.state == .nonSpeech {
+            if let quiet = run.confidentNonSpeech, update.audioRange.lowerBound <= quiet.upperBound {
+                run.confidentNonSpeech = quiet.lowerBound..<update.audioRange.upperBound
+            } else {
+                run.confidentNonSpeech = update.audioRange
+            }
+        } else {
+            run.confidentNonSpeech = nil
+        }
+        if update.allowsAmbientCorroboration, update.state == .nonSpeech {
+            if let previous = run.ambientEvidence, update.audioRange.lowerBound <= previous.upperBound {
+                run.ambientEvidence = previous.lowerBound..<update.audioRange.upperBound
+            } else {
+                run.ambientEvidence = update.audioRange
+            }
+        } else {
+            run.ambientEvidence = nil
+        }
+        run.activityMonitoringDegraded = false
+        run.lastQualifiedActivity = observedAt
+        run.qualifiedActivityThrough = update.audioRange.upperBound
+        applyPolicy(run.policy.speechChanged(isSpeaking: speaking, at: observedAt), run: run)
+        publish()
+    }
+
+    private func expireActivityEvidence(_ run: Run, at time: ContinuousClock.Instant) {
+        let lastEvidence = run.lastQualifiedActivity ?? run.policy.startedAt
+        if time - lastEvidence > .seconds(1), !run.activityMonitoringDegraded {
+            suspendInactivity(run, at: time)
+        }
+    }
+
+    private func suspendInactivity(_ run: Run, at time: ContinuousClock.Instant) {
+        run.activityMonitoringDegraded = true
+        run.lastQualifiedActivity = nil
+        run.qualifiedActivityThrough = nil
+        run.confidentNonSpeech = nil
+        run.ambientEvidence = nil
+        applyPolicy(run.policy.suspendInactivity(at: time), run: run)
+    }
+
+    private func voiceActivityFailed(_ run: Run) {
+        guard self.run === run, run.stopReason == nil, let detector = run.activity else { return }
+        run.activity = nil
+        suspendInactivity(run, at: now())
+        detector.cancel()
+        publish()
+    }
+
+    private func stopVoiceActivity(_ run: Run) {
+        let detector = run.activity
+        run.activity = nil
+        run.confidentNonSpeech = nil
+        detector?.cancel()
+    }
+
+    private func applyPolicy(_ state: MinutesStopPolicy.State, run: Run) {
+        guard case .stopped(let reason) = state else { return }
+        switch reason {
+        case .manual: beginStop(run, reason: .manual)
+        case .inactivity: beginStop(run, reason: .inactivity)
+        case .duration: beginStop(run, reason: .duration)
+        }
+    }
+
+}

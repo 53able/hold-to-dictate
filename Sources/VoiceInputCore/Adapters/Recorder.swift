@@ -101,20 +101,7 @@ public final class Recorder: @unchecked Sendable {
         do {
             let input = engine.inputNode
             let hwFormat = input.outputFormat(forBus: 0)
-            guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
-                throw RecorderError.noInputDevice
-            }
-            guard let targetFormat = AVAudioFormat(
-                commonFormat: .pcmFormatFloat32,
-                sampleRate: Double(SampleBuffer.sampleRate),
-                channels: 1,
-                interleaved: false
-            ) else {
-                throw RecorderError.unsupportedInputFormat("cannot create 16 kHz mono target format")
-            }
-            guard let converter = AVAudioConverter(from: hwFormat, to: targetFormat) else {
-                throw RecorderError.unsupportedInputFormat("\(hwFormat)")
-            }
+            let (converter, targetFormat) = try MicrophoneResampler.make(inputFormat: hwFormat)
 
             activeConverter = converter
             activeTargetFormat = targetFormat
@@ -173,17 +160,8 @@ public final class Recorder: @unchecked Sendable {
         return AudioClip(samples: samples)
     }
 
-    /// Signals end-of-stream so the converter emits the frames it still holds (resampler tail).
     private func flush(_ converter: AVAudioConverter, targetFormat: AVAudioFormat) {
-        guard let out = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: 4096) else { return }
-        var convError: NSError?
-        let status = converter.convert(to: out, error: &convError) { _, inputStatus in
-            inputStatus.pointee = .endOfStream
-            return nil
-        }
-        guard status != .error, convError == nil,
-              out.frameLength > 0, let channel = out.floatChannelData?[0] else { return }
-        let chunk = Array(UnsafeBufferPointer(start: channel, count: Int(out.frameLength)))
+        guard let chunk = MicrophoneResampler.flush(converter, targetFormat: targetFormat) else { return }
         lock.lock()
         buffer.append(chunk)
         lock.unlock()
@@ -196,14 +174,43 @@ public final class Recorder: @unchecked Sendable {
         let full = buffer.isFull
         if full { buffer.markTruncated() }
         lock.unlock()
-        if full { return }
+        guard !full,
+              let chunk = MicrophoneResampler.convert(pcm, converter: converter,
+                                                     targetFormat: targetFormat, ratio: ratio) else { return }
 
+        lock.lock()
+        buffer.append(chunk)
+        lock.unlock()
+    }
+}
+
+extension Recorder: AudioRecording {}
+
+/// The two recording modes use the same microphone format and conversion.
+enum MicrophoneResampler {
+    static func make(inputFormat: AVAudioFormat) throws -> (AVAudioConverter, AVAudioFormat) {
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+            throw RecorderError.noInputDevice
+        }
+        guard let targetFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: Double(SampleBuffer.sampleRate),
+            channels: 1,
+            interleaved: false
+        ) else {
+            throw RecorderError.unsupportedInputFormat("cannot create 16 kHz mono target format")
+        }
+        guard let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
+            throw RecorderError.unsupportedInputFormat("\(inputFormat)")
+        }
+        return (converter, targetFormat)
+    }
+
+    static func convert(_ pcm: AVAudioPCMBuffer, converter: AVAudioConverter,
+                        targetFormat: AVAudioFormat, ratio: Double) -> [Float]? {
         let capacity = AVAudioFrameCount((Double(pcm.frameLength) * ratio).rounded(.up)) + 32
-        guard let out = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else { return }
-
         var supplied = false
-        var convError: NSError?
-        let status = converter.convert(to: out, error: &convError) { _, inputStatus in
+        return output(converter, format: targetFormat, capacity: capacity) { _, inputStatus in
             if supplied {
                 inputStatus.pointee = .noDataNow
                 return nil
@@ -212,14 +219,23 @@ public final class Recorder: @unchecked Sendable {
             inputStatus.pointee = .haveData
             return pcm
         }
-        guard status != .error, convError == nil,
-              out.frameLength > 0, let channel = out.floatChannelData?[0] else { return }
+    }
 
-        let chunk = Array(UnsafeBufferPointer(start: channel, count: Int(out.frameLength)))
-        lock.lock()
-        buffer.append(chunk)
-        lock.unlock()
+    static func flush(_ converter: AVAudioConverter, targetFormat: AVAudioFormat) -> [Float]? {
+        output(converter, format: targetFormat, capacity: 4096) { _, inputStatus in
+            inputStatus.pointee = .endOfStream
+            return nil
+        }
+    }
+
+    private static func output(_ converter: AVAudioConverter, format: AVAudioFormat,
+                               capacity: AVAudioFrameCount, input: @escaping AVAudioConverterInputBlock) -> [Float]? {
+        guard let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return nil }
+        var error: NSError?
+        let status = converter.convert(to: out, error: &error, withInputFrom: input)
+        guard status != .error, error == nil else { return nil }
+        guard out.frameLength > 0 else { return [] }
+        guard let channel = out.floatChannelData?[0] else { return nil }
+        return Array(UnsafeBufferPointer(start: channel, count: Int(out.frameLength)))
     }
 }
-
-extension Recorder: AudioRecording {}

@@ -18,6 +18,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         var installUpdate: () -> Void
         var quit: () -> Void
         var menuWillOpen: () -> Void
+        var toggleMinutes: () -> Void
+        var toggleMinutesOverlay: () -> Void
+        var setMinutesSilence: (MinutesSilenceSettings) -> Void
+        var setMinutesShortcut: (MinutesShortcut) -> Void
+        var recoverMinutes: () -> Void
     }
 
     private let actions: Actions
@@ -27,6 +32,14 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let updateItem = NSMenuItem()
     private let stateItem = NSMenuItem()
     private let notificationItem = NSMenuItem()
+    private let minutesItem = NSMenuItem()
+    private let minutesReason = NSMenuItem()
+    private let recoveryItem = NSMenuItem()
+    private let minutesSettings = MinutesSettingsMenu()
+    private var recordingTitle = ""
+    private var statusView: StatusViewModel?
+    private var renderedIcon: StatusIcon?
+    private var noticeVisible = false
     private var cleanupItems: [CleanupMode: NSMenuItem] = [:]
     private var speechModelItems: [SpeechModel: NSMenuItem] = [:]
     private let incrementalItem = NSMenuItem()
@@ -34,9 +47,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private var permissionItems: [PermissionKind: NSMenuItem] = [:]
     private var bannerClearTask: Task<Void, Never>?
 
-    init(actions: Actions, installedVersion: String) {
+    init(actions: Actions, installedVersion: String, statusItem: NSStatusItem? = nil) {
         self.actions = actions
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        self.statusItem = statusItem ?? NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         super.init()
         buildMenu(installedVersion: installedVersion)
     }
@@ -49,6 +62,24 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
         stateItem.isEnabled = false
         menu.addItem(stateItem)
+        menu.addItem(.separator())
+
+        minutesItem.target = self
+        minutesItem.action = #selector(toggleMinutes)
+        menu.addItem(minutesItem)
+        minutesReason.isEnabled = false
+        menu.addItem(minutesReason)
+        recoveryItem.title = "アプリ内議事録を確認…"
+        recoveryItem.target = self
+        recoveryItem.action = #selector(recoverMinutes)
+        recoveryItem.isHidden = true
+        menu.addItem(recoveryItem)
+        let minutesSettingsItem = NSMenuItem(title: "議事録設定", action: nil, keyEquivalent: "")
+        minutesSettingsItem.submenu = minutesSettings.menu
+        minutesSettings.onOverlay = actions.toggleMinutesOverlay
+        minutesSettings.onSilence = actions.setMinutesSilence
+        minutesSettings.onShortcut = actions.setMinutesShortcut
+        menu.addItem(minutesSettingsItem)
         menu.addItem(.separator())
 
         for kind in PermissionKind.allCases {
@@ -133,6 +164,39 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         statusItem.menu = menu
     }
 
+    func renderMinutes(
+        recording: Bool,
+        elapsed: String?,
+        reason: String?,
+        recovery: MinutesRecoveryDisplay?,
+        settings: AppSettings
+    ) {
+        minutesItem.title = (recording ? "議事録を停止" : "議事録を開始") + "   " + settings.minutesShortcut.title
+        minutesItem.state = recording ? .on : .off
+        minutesItem.isEnabled = recording || reason == nil
+        minutesReason.title = reason ?? ""
+        minutesReason.isHidden = reason == nil
+        recoveryItem.title = recovery.map { "アプリ内議事録を確認…（\($0.summary)）" } ?? "アプリ内議事録を確認…"
+        recoveryItem.isHidden = recovery == nil
+        recoveryItem.isEnabled = recovery != nil
+        recordingTitle = recording ? " ● 録音中 " + (elapsed ?? "00:00") + (reason == nil ? "" : " ⚠︎") : ""
+        renderButtonTitle()
+        minutesSettings.render(overlayEnabled: settings.minutesOverlay, silence: settings.minutesSilence,
+                               shortcut: settings.minutesShortcut)
+    }
+
+    private func renderButtonTitle() {
+        guard let button = statusItem.button else { return }
+        button.imagePosition = .imageLeft
+        button.title = recordingTitle + (noticeVisible ? " ⚠︎" : "")
+        guard let icon = recordingTitle.isEmpty ? statusView?.icon : .recording else { return }
+        let description = "HoldToDictate " + (recordingTitle.isEmpty ? statusView?.text ?? "" : "議事録を録音中")
+        if renderedIcon != icon || button.image?.accessibilityDescription != description {
+            button.image = statusImage(for: icon, accessibilityDescription: description)
+            renderedIcon = icon
+        }
+    }
+
     func renderVersions(latest: String, candidate: String?, canInstall: Bool) {
         latestVersionItem.title = "最新バージョン  \(latest)"
         updateItem.isHidden = candidate == nil
@@ -158,9 +222,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         dockItem.state = dockVisible ? .on : .off
 
         stateItem.title = view.text
-        if let button = statusItem.button {
-            button.image = statusImage(for: view.icon, accessibilityDescription: "HoldToDictate " + view.text)
-        }
+        statusView = view
+        renderButtonTitle()
     }
 
     /// Notifications are shown in the menu bar itself (title + menu line); this works for
@@ -168,13 +231,15 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     func showNotice(_ message: String) {
         notificationItem.title = "通知: \(message)"
         notificationItem.isHidden = false
-        statusItem.button?.title = " ⚠︎"
+        noticeVisible = true
+        renderButtonTitle()
         statusItem.button?.toolTip = message
         bannerClearTask?.cancel()
         bannerClearTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 6_000_000_000)
             guard !Task.isCancelled else { return }
-            self?.statusItem.button?.title = ""
+            self?.noticeVisible = false
+            self?.renderButtonTitle()
             self?.statusItem.button?.toolTip = nil
         }
     }
@@ -202,6 +267,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     @objc private func toggleIncremental() { actions.toggleIncremental() }
     @objc private func toggleDock() { actions.toggleDock() }
+    @objc private func toggleMinutes() { actions.toggleMinutes() }
+    @objc private func recoverMinutes() { actions.recoverMinutes() }
     @objc private func correctLastInput() { actions.correctLastInput() }
     @objc private func revealDictionary() { actions.revealDictionary() }
     @objc private func revealMetrics() { actions.revealMetrics() }
@@ -224,5 +291,61 @@ private extension NSMenuItem {
         text.addAttribute(.foregroundColor, value: color, range: NSRange(location: 0, length: 1))
         attributedTitle = text
         self.title = title
+    }
+}
+
+/// Text-free status for the menu, with recovery actions enabled only after the run finishes.
+struct MinutesRecoveryDisplay {
+    enum Action: Equatable {
+        case copyConfirmed, copyDraft, saveAudio, retryJudgment, discard
+
+        var title: String {
+            switch self {
+            case .copyConfirmed: return "確定文をコピー"
+            case .copyDraft: return "下書きをコピー"
+            case .saveAudio: return "未認識音声を保存…"
+            case .retryJudgment: return "再判定"
+            case .discard: return "議事録を破棄…"
+            }
+        }
+    }
+
+    let confirmedCount: Int
+    let hasDraft: Bool
+    let hasAudio: Bool
+    let audioCount: Int?
+    let canRecover: Bool
+    let canRetry: Bool
+
+    var summary: String {
+        var text = "確定 \(confirmedCount)件・下書き \(hasDraft ? 1 : 0)件"
+        if let audioCount {
+            text += "・未認識音声 \(audioCount)区間"
+        } else if hasAudio {
+            text += "・未認識音声あり"
+        }
+        return text
+    }
+
+    var isVisible: Bool { confirmedCount > 0 || hasDraft || hasAudio || canRetry }
+
+    var actions: [Action] {
+        var actions: [Action] = []
+        if confirmedCount > 0 { actions.append(.copyConfirmed) }
+        if canRecover && hasDraft { actions.append(.copyDraft) }
+        if canRecover && hasAudio { actions.append(.saveAudio) }
+        if canRetry { actions.append(.retryJudgment) }
+        if canRecover && isVisible { actions.append(.discard) }
+        return actions
+    }
+
+    func canCopyConfirmed(_ displayed: String, current: String?) -> Bool {
+        confirmedCount > 0 && !displayed.isEmpty && current?.utf8.starts(with: displayed.utf8) == true
+    }
+
+    func action(for response: NSApplication.ModalResponse) -> Action? {
+        let index = response.rawValue - NSApplication.ModalResponse.alertSecondButtonReturn.rawValue
+        let available = actions
+        return available.indices.contains(index) ? available[index] : nil
     }
 }
