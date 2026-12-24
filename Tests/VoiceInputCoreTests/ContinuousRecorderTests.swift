@@ -2,6 +2,17 @@ import XCTest
 @testable import VoiceInputCore
 
 final class ContinuousRecorderTests: XCTestCase {
+    func testWatchdogUsesCallbackProgressIncludingSilentPCM() {
+        let start = ContinuousClock().now
+        var progress = ContinuousInputProgress()
+        XCTAssertFalse(progress.isStalled(at: start))
+        progress.received(at: start)
+        XCTAssertFalse(progress.isStalled(at: start + .milliseconds(2_999)))
+        progress.received(at: start + .seconds(2))
+        XCTAssertFalse(progress.isStalled(at: start + .seconds(4)))
+        XCTAssertTrue(progress.isStalled(at: start + .seconds(5)))
+    }
+
     func testDrainingSupportsMoreThanTwoMinutesWithContiguousRanges() throws {
         var buffer = ContinuousAudioBuffer(sampleLimit: 30 * 16_000)
         for second in 0..<121 {

@@ -75,6 +75,7 @@ public final class ContinuousRecorder: @unchecked Sendable {
         var isRecording = true
         var protected = false
         var captureFailed = false
+        var inputProgress = ContinuousInputProgress()
     }
 
     private enum StartFailure: LocalizedError {
@@ -92,10 +93,12 @@ public final class ContinuousRecorder: @unchecked Sendable {
     private var capture: Capture?
     /// A protection event can arrive before start acquires the lifecycle lock.
     private var sealedStartID: UUID?
-    // These three references are accessed only under lifecycleLock.
+    // Engine resources are accessed only under lifecycleLock.
     private var engine: AVAudioEngine?
     private var converter: AVAudioConverter?
     private var targetFormat: AVAudioFormat?
+    private var configurationObserver: NSObjectProtocol?
+    private var inputWatchdog: DispatchSourceTimer?
 
     public init() {}
 
@@ -124,22 +127,31 @@ public final class ContinuousRecorder: @unchecked Sendable {
                     self?.handle(pcm, id: id, converter: converter, targetFormat: targetFormat, ratio: ratio)
                 }
 
+                let observer = NotificationCenter.default.addObserver(
+                    forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
+                ) { [weak self] _ in
+                    self?.interrupt(id: id)
+                }
                 engine.prepare()
                 do {
                     if stateLock.withLock({ capture?.accepting == true }) {
                         try engine.start()
                     }
                 } catch {
+                    NotificationCenter.default.removeObserver(observer)
                     input.removeTap(onBus: 0)
                     engine.stop()
                     throw RecorderError.engineFailed(error.localizedDescription)
                 }
 
+                configurationObserver = observer
                 self.engine = engine
                 self.converter = converter
                 self.targetFormat = targetFormat
                 if stateLock.withLock({ capture?.accepting == false }) {
                     finishLocked(id: id, flush: true)
+                } else {
+                    startInputWatchdog(id: id)
                 }
             } catch {
                 stateLock.withLock {
@@ -208,6 +220,12 @@ public final class ContinuousRecorder: @unchecked Sendable {
 
     private func handle(_ pcm: AVAudioPCMBuffer, id: UUID, converter: AVAudioConverter,
                         targetFormat: AVAudioFormat, ratio: Double) {
+        if pcm.frameLength > 0 {
+            stateLock.withLock {
+                guard capture?.id == id, capture?.accepting == true else { return }
+                capture?.inputProgress.received(at: .now)
+            }
+        }
         let shouldStop = conversionLock.withLock {
             guard stateLock.withLock({ capture?.id == id && capture?.accepting == true }) else {
                 return false
@@ -238,8 +256,35 @@ public final class ContinuousRecorder: @unchecked Sendable {
         }
     }
 
+    private func startInputWatchdog(id: UUID) {
+        stateLock.withLock { capture?.inputProgress.received(at: .now) }
+        let timer = DispatchSource.makeTimerSource(queue: stopQueue)
+        timer.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1))
+        timer.setEventHandler { [weak self] in self?.interrupt(id: id, onlyIfStalled: true) }
+        inputWatchdog = timer
+        timer.resume()
+    }
+
+    private func interrupt(id: UUID, onlyIfStalled: Bool = false) {
+        let sealed = stateLock.withLock {
+            guard let capture, capture.id == id, capture.accepting,
+                  !onlyIfStalled || capture.inputProgress.isStalled(at: .now) else { return false }
+            self.capture?.captureFailed = true
+            self.capture?.accepting = false
+            return true
+        }
+        // Engine teardown from the configuration notification can deadlock.
+        if sealed { stopQueue.async { [weak self] in self?.stop(id: id) } }
+    }
+
     private func finishLocked(id: UUID, flush: Bool) {
         guard stateLock.withLock({ capture?.id == id && capture?.isRecording == true }) else { return }
+        inputWatchdog?.cancel()
+        inputWatchdog = nil
+        if let configurationObserver {
+            NotificationCenter.default.removeObserver(configurationObserver)
+            self.configurationObserver = nil
+        }
         if let engine {
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
@@ -266,5 +311,17 @@ public final class ContinuousRecorder: @unchecked Sendable {
         converter = nil
         targetFormat = nil
         stateLock.withLock { capture?.isRecording = false }
+    }
+}
+
+
+// Silence still produces input callbacks. Only the absence of PCM is a stall.
+struct ContinuousInputProgress {
+    private var lastInput: ContinuousClock.Instant?
+
+    mutating func received(at time: ContinuousClock.Instant) { lastInput = time }
+
+    func isStalled(at time: ContinuousClock.Instant) -> Bool {
+        lastInput.map { time - $0 >= .seconds(3) } ?? false
     }
 }
