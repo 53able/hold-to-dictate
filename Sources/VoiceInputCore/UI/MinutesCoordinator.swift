@@ -131,8 +131,15 @@ public final class MinutesCoordinator {
         public let warning: MinutesStopPolicy.Warning?
         public let stopReason: StopReason?
         let stopFailure: StopFailure?
+        /// The editor receiving confirmed text, or nil when text stays in the app only.
         public let destinationName: String?
         public let pendingCount: Int
+        /// Confirmed entries waiting for the editor to regain focus.
+        public let undeliveredCount: Int
+        /// Text was pasted but the editor did not show the expected caret movement.
+        public let hasUnverifiedDelivery: Bool
+        /// Entries that will never be sent because sleep or quitting the editor ended delivery.
+        public let abandonedCount: Int
         public let activityMonitoringDegraded: Bool
         public let draft: String?
         public let hasRecovery: Bool
@@ -150,6 +157,14 @@ public final class MinutesCoordinator {
 
     private final class Run {
         let id = UUID()
+        let destination: (any MinutesTextDestination)?
+        var nextDelivery: ContinuousClock.Instant
+        var hasUnverifiedDelivery = false
+        /// Sleep protection and quitting the editor both end delivery for good.
+        @MainActor var activeDestination: (any MinutesTextDestination)? {
+            guard !protected, let destination, destination.isAvailable else { return nil }
+            return destination
+        }
         let transcriber: any Transcriber
         let language: String?
         var session: MinutesSession
@@ -222,8 +237,10 @@ public final class MinutesCoordinator {
         var replayStableHead: MinutesConfirmation.Piece?
         var replayRecognitionReported = false
 
-        init(transcriber: any Transcriber, language: String?,
+        init(destination: (any MinutesTextDestination)?, transcriber: any Transcriber, language: String?,
              mode: MinutesConfirmation.Mode, now: ContinuousClock.Instant) {
+            self.destination = destination
+            nextDelivery = now
             self.transcriber = transcriber
             self.language = language
             session = MinutesSession()
@@ -403,6 +420,10 @@ public final class MinutesCoordinator {
     private var recognitionID: UUID?
     private var judgment: Task<Void, Never>?
     private var judgmentID: UUID?
+    /// One paste at a time, across runs, because each borrows the clipboard.
+    private var isDelivering = false
+    /// Lets the owner hold delivery while something else is pasting.
+    var allowsDelivery: @MainActor () -> Bool = { true }
     var onReplayEvent: (@MainActor (ReplayEvent) -> Void)?
     var observesReplayCandidateChurn = false
     public var onChange: (@MainActor (Snapshot) -> Void)?
@@ -454,8 +475,12 @@ public final class MinutesCoordinator {
             warning: allowed ? warning : nil,
             stopReason: run?.stopReason,
             stopFailure: allowed ? run?.stopFailure : nil,
-            destinationName: allowed ? run.map { _ in "アプリ内議事録" } : nil,
+            destinationName: allowed ? run?.activeDestination?.displayName : nil,
             pendingCount: allowed ? (run?.session.pending.count ?? 0) : 0,
+            undeliveredCount: allowed && run?.activeDestination != nil ? (run?.session.undelivered.count ?? 0) : 0,
+            hasUnverifiedDelivery: allowed && run?.hasUnverifiedDelivery == true,
+            abandonedCount: allowed && run?.destination != nil && run?.activeDestination == nil
+                ? (run?.session.undelivered.count ?? 0) : 0,
             activityMonitoringDegraded: allowed && run?.stopReason == nil && run?.activityMonitoringDegraded == true,
             draft: allowed ? run?.session.draft : nil,
             hasRecovery: allowed && run.map(hasRecovery) == true,
@@ -467,11 +492,16 @@ public final class MinutesCoordinator {
 
     public func start(mode: MinutesConfirmation.Mode,
                       transcriber: any Transcriber, language: String?) throws {
+        try start(destination: nil, mode: mode, transcriber: transcriber, language: language)
+    }
+
+    func start(destination: (any MinutesTextDestination)?, mode: MinutesConfirmation.Mode,
+               transcriber: any Transcriber, language: String?) throws {
         guard protection.state.allowsRecording else { throw StartError.protectionUnavailable }
         guard mode != .contextual || judge != nil else { throw StartError.judgmentUnavailable }
         guard recognition == nil, judgment == nil,
               run.map({ $0.finished && !hasRecovery($0) }) ?? true else { throw StartError.sessionBusy }
-        let created = Run(transcriber: transcriber,
+        let created = Run(destination: destination, transcriber: transcriber,
                           language: language, mode: mode, now: now())
         if observesReplayCandidateChurn { created.confirmation.observeReplayCandidates() }
         run = created
@@ -572,6 +602,19 @@ public final class MinutesCoordinator {
         return run.session.pending.map(\.text).joined()
     }
 
+    /// Call after the user copies the confirmed text. Sending the same text
+    /// automatically as well would duplicate it.
+    func confirmedMinutesCopied(_ text: String) {
+        guard let run else { return }
+        var remaining = text.utf8.count
+        for entry in run.session.pending {
+            remaining -= entry.text.utf8.count
+            guard remaining >= 0 else { break }
+            run.session.markDelivered(through: entry.sequence, verified: false)
+        }
+        publish()
+    }
+
     public func recovery() -> Recovery? {
         guard let run, protection.state.allowsRecording, run.finished, hasRecovery(run) else { return nil }
         preserveRecorderAudio(run)
@@ -596,7 +639,7 @@ public final class MinutesCoordinator {
     }
 
     private func hasRecovery(_ run: Run) -> Bool {
-        !run.session.pending.isEmpty || run.session.draft != nil ||
+        (!run.session.pending.isEmpty && !run.session.isFullyDelivered) || run.session.draft != nil ||
             !run.retainedAudio.isEmpty || run.processing != nil ||
             run.stream?.unresolvedAudio.isEmpty == false ||
             (run.finished && (recorder.status(id: run.id)?.pendingSampleCount ?? 0) > 0)
@@ -620,9 +663,48 @@ public final class MinutesCoordinator {
         ticker = nil
     }
 
+    private func stopTickerIfDone(_ run: Run) {
+        guard run.finished else { return }
+        guard run.activeDestination == nil || run.session.undelivered.isEmpty else { return }
+        stopTicker()
+        // The editor may have quit since the last update.
+        if run.destination != nil { publish() }
+    }
+
+    private func canDeliver(_ run: Run) -> Bool {
+        self.run === run && run.activeDestination != nil && protection.state.allowsRecording && allowsDelivery()
+    }
+
+    private func deliver(_ run: Run, at time: ContinuousClock.Instant) {
+        guard let destination = run.activeDestination, !isDelivering, time >= run.nextDelivery, canDeliver(run),
+              let first = run.session.undelivered.first, let last = run.session.undelivered.last else { return }
+        run.nextDelivery = time.advanced(by: .seconds(1))
+        isDelivering = true
+        let text = run.session.undelivered.map(\.text).joined()
+        Task { [weak self] in
+            let outcome = await destination.insert(text) { [weak self] in
+                // Copying the text by hand while this waits also withdraws it.
+                self?.canDeliver(run) == true && run.session.undelivered.first?.sequence == first.sequence
+            }
+            guard let self else { return }
+            self.isDelivering = false
+            if outcome != .deferred {
+                run.session.markDelivered(through: last.sequence, verified: outcome == .written)
+                if outcome == .unverified { run.hasUnverifiedDelivery = true }
+            }
+            if self.run === run { self.publish() }
+        }
+    }
+
     func update() {
         guard let run, protection.state.allowsRecording else { return }
         var now = now()
+        if run.finished, run.destination != nil {
+            // Only held text is left. It is sent when the editor regains focus.
+            deliver(run, at: now)
+            stopTickerIfDone(run)
+            return
+        }
         if run.stopReason == nil {
             validateActivityEvidence(run, at: now)
             applyPolicy(run.policy.advance(to: now), run: run)
@@ -660,9 +742,8 @@ public final class MinutesCoordinator {
                 processAudio(run)
             }
         }
-        if run.finished {
-            stopTicker()
-        }
+        deliver(run, at: now)
+        stopTickerIfDone(run)
         publish()
     }
 

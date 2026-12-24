@@ -1954,7 +1954,7 @@ private final class TestVoiceActivity: MinutesVoiceActivity {
 
 
 
-private actor DelayedRecognition: Transcriber {
+actor DelayedRecognition: Transcriber {
     private var answer: CheckedContinuation<String, Never>?
     private var started: CheckedContinuation<Void, Never>?
 
