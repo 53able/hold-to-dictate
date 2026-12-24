@@ -23,6 +23,8 @@ public struct MinutesSession: Sendable {
     private var nextSequence = 1
     private var lastConfirmedEnd = 0
     private var confirmationClosed = false
+    private var deliveredCount = 0
+    private var hasUnverifiedDelivery = false
     public private(set) var draft: String?
 
     public init(pendingByteLimit: Int = 1_048_576) {
@@ -30,6 +32,22 @@ public struct MinutesSession: Sendable {
     }
 
     public var pending: [Entry] { queue }
+
+    /// Entries not yet sent to an editor. Sent entries stay in `pending`.
+    public var undelivered: ArraySlice<Entry> { queue.dropFirst(deliveredCount) }
+
+    /// True once every entry is known to be in the editor.
+    public var isFullyDelivered: Bool {
+        !queue.isEmpty && undelivered.isEmpty && !hasUnverifiedDelivery
+    }
+
+    /// Never send entries through this sequence again. An unverified delivery
+    /// keeps the session's text subject to recovery.
+    public mutating func markDelivered(through sequence: Int, verified: Bool) {
+        guard sequence > deliveredCount, sequence <= queue.count else { return }
+        deliveredCount = sequence
+        if !verified { hasUnverifiedDelivery = true }
+    }
 
     /// Stages a draft for recovery only. The recognizer owns its size limit.
     public mutating func setDraft(_ text: String?) {
