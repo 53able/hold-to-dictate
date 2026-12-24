@@ -82,7 +82,6 @@ public final class MinutesCoordinator {
         case streamCloseTimeout, streamInputDiscontinuity, streamInputTerminated
         case streamInvalidPiece, streamInvalidProgress, streamInvalidCandidate
         case streamFailed, streamEndedEarly, streamRotationIncomplete
-        case unrecognizedAudio
         case captureBacklog, assemblerLimit, streamUnresolvedLimit, streamInputBacklog
         case candidateTooLarge, batchInvalidCandidate, confirmedOutputRejected, recoveryAudioLimit
     }
@@ -119,9 +118,7 @@ public final class MinutesCoordinator {
         let stopFailure: StopFailure?
         public let destinationName: String?
         public let pendingCount: Int
-        public let hasDeliveredText: Bool
         public let activityMonitoringDegraded: Bool
-        public let requiresReconciliation: Bool
         public let draft: String?
         public let hasRecovery: Bool
         /// Safe for quit confirmation while protected. No body, count or destination is exposed.
@@ -134,15 +131,13 @@ public final class MinutesCoordinator {
         public let pending: [String]
         public let draft: String?
         public let audio: [ContinuousAudioWindow]
-        public let requiresReconciliation: Bool
     }
 
     private final class Run {
         let id = UUID()
-        let destination: MinutesDestination?
         let transcriber: any Transcriber
         let language: String?
-        var session: MinutesSession<MinutesDestination?>
+        var session: MinutesSession
         var confirmation: MinutesConfirmation
         var policy: MinutesStopPolicy
         var pieces: [MinutesConfirmation.Piece] = []
@@ -159,14 +154,12 @@ public final class MinutesCoordinator {
         var qualifiedActivityThrough: Int?
         var confidentNonSpeech: Range<Int>?
         var activityMonitoringDegraded = false
-        var hasDeliveredText = false
         var processing: ContinuousAudioWindow?
         var processingDeadline: ContinuousClock.Instant?
         var retainedAudio: [ContinuousAudioWindow] = []
         private var recoveryBudget = MinutesRecoveryBudget()
 
         func preserveGaps(_ gaps: [ContinuousAudioWindow], alignedSpeech: [Range<Int>] = []) -> Bool {
-            guard destination == nil else { return gaps.isEmpty }
             guard recoveryBudget.admit(gaps: gaps.map(\.audioRange), alignedSpeech: alignedSpeech) else { return false }
             retainedAudio.append(contentsOf: gaps)
             for gap in gaps {
@@ -179,7 +172,6 @@ public final class MinutesCoordinator {
         var stopReason: StopReason?
         var stopFailure: StopFailure?
         var starting = true
-        var recoveryClaimed = false
         var protected = false
         var finished = false
         var judgmentInvalidated = false
@@ -192,17 +184,14 @@ public final class MinutesCoordinator {
         var replayInvalidationReported = false
         var replayStableHead: MinutesConfirmation.Piece?
         var replayRecognitionReported = false
-        var nextDelivery: ContinuousClock.Instant
 
-        init(destination: MinutesDestination?, transcriber: any Transcriber, language: String?,
+        init(transcriber: any Transcriber, language: String?,
              mode: MinutesConfirmation.Mode, now: ContinuousClock.Instant) {
-            self.destination = destination
             self.transcriber = transcriber
             self.language = language
-            session = MinutesSession(destination: destination)
+            session = MinutesSession()
             confirmation = MinutesConfirmation(mode: mode)
             policy = MinutesStopPolicy(startedAt: now, monitorInactivityFromStart: false)
-            nextDelivery = now
         }
 
         func enqueue(_ text: String, range: Range<Int>) -> Bool {
@@ -428,12 +417,10 @@ public final class MinutesCoordinator {
             warning: allowed ? warning : nil,
             stopReason: run?.stopReason,
             stopFailure: run?.stopFailure,
-            destinationName: allowed ? run.map { $0.destination?.displayName ?? "アプリ内議事録" } : nil,
+            destinationName: allowed ? run.map { _ in "アプリ内議事録" } : nil,
             pendingCount: allowed ? (run?.session.pending.count ?? 0) : 0,
-            hasDeliveredText: allowed && run?.hasDeliveredText == true,
             activityMonitoringDegraded: allowed && run?.stopReason == nil && run?.activityMonitoringDegraded == true,
-            requiresReconciliation: allowed && run?.session.requiresReconciliation == true,
-            draft: allowed && (run?.destination == nil || run?.confirmation.mode == .contextual) ? run?.session.draft : nil,
+            draft: allowed ? run?.session.draft : nil,
             hasRecovery: allowed && run.map(hasRecovery) == true,
             hasRetainedContent: run.map(hasRecovery) == true,
             hasUnrecognizedAudio: allowed && run?.retainedAudio.isEmpty == false,
@@ -441,13 +428,13 @@ public final class MinutesCoordinator {
         )
     }
 
-    public func start(destination: MinutesDestination? = nil, mode: MinutesConfirmation.Mode,
+    public func start(mode: MinutesConfirmation.Mode,
                       transcriber: any Transcriber, language: String?) throws {
         guard protection.state.allowsRecording else { throw StartError.protectionUnavailable }
         guard mode != .contextual || judge != nil else { throw StartError.judgmentUnavailable }
         guard recognition == nil, judgment == nil,
               run.map({ $0.finished && !hasRecovery($0) }) ?? true else { throw StartError.sessionBusy }
-        let created = Run(destination: destination, transcriber: transcriber,
+        let created = Run(transcriber: transcriber,
                           language: language, mode: mode, now: now())
         if observesReplayCandidateChurn { created.confirmation.observeReplayCandidates() }
         run = created
@@ -541,24 +528,9 @@ public final class MinutesCoordinator {
         publish()
     }
 
-    @discardableResult
-    public func reconcile(alreadyWritten: Bool) -> Bool {
-        guard let run, protection.state.allowsRecording, !run.protected, !run.recoveryClaimed,
-              run.session.requiresReconciliation else { return false }
-        guard let destination = run.destination else { return false }
-        let verified = destination.reconcile(alreadyWritten: alreadyWritten) {
-            self.protection.state.allowsRecording && !run.protected && !run.recoveryClaimed
-        }
-        guard verified else { return false }
-        let resolved = run.session.reconcile(alreadyWritten ? .alreadyWritten : .retry)
-        if resolved, alreadyWritten { run.hasDeliveredText = true }
-        publish()
-        return resolved
-    }
-
     /// The current in-app transcript, including while capture is active.
     public var confirmedMinutes: String? {
-        guard protection.state.allowsRecording, let run, run.destination == nil,
+        guard protection.state.allowsRecording, let run,
               !run.session.pending.isEmpty else { return nil }
         return run.session.pending.map(\.text).joined()
     }
@@ -569,20 +541,8 @@ public final class MinutesCoordinator {
         return Recovery(
             pending: run.session.pending.map(\.text),
             draft: run.session.draft,
-            audio: run.retainedAudio,
-            requiresReconciliation: run.session.requiresReconciliation
+            audio: run.retainedAudio
         )
-    }
-
-    /// Claim custody before exporting or copying. Pending delivery is frozen
-    /// for this recording, even if the user asks to export a second time.
-    public func claimRecovery() -> Recovery? {
-        guard let run, let snapshot = recovery() else { return nil }
-        run.recoveryClaimed = true
-        run.session.suspendDelivery()
-        stopTicker()
-        publish()
-        return snapshot
     }
 
     @discardableResult
@@ -663,11 +623,7 @@ public final class MinutesCoordinator {
                 processAudio(run)
             }
         }
-        if run.destination != nil, !run.protected, !run.recoveryClaimed, now >= run.nextDelivery, !run.session.pending.isEmpty {
-            run.nextDelivery = now.advanced(by: .seconds(1))
-            deliverNext(run)
-        }
-        if run.finished, run.destination == nil || run.protected || run.recoveryClaimed || run.session.pending.isEmpty {
+        if run.finished {
             stopTicker()
         }
         publish()
@@ -714,7 +670,7 @@ public final class MinutesCoordinator {
         }
         if let deadline = stream.inputDeadline {
             guard now >= deadline else { return }
-            guard stream.rotating, run.stopReason == nil, run.destination == nil,
+            guard stream.rotating, run.stopReason == nil,
                   !stream.cancellingTimedOutRotation else {
                 stopWithRecovery(run, reason: .recognition, failure: .streamCloseTimeout)
                 return
@@ -828,8 +784,8 @@ public final class MinutesCoordinator {
             }
             stream.processedThrough = max(stream.processedThrough, stream.baseOffset + processed)
             guard stream.releaseFinalizedAudio(in: run) else {
-                stopWithRecovery(run, reason: run.destination == nil ? .recoveryCapacity : .recognition,
-                                 failure: run.destination == nil ? .recoveryAudioLimit : .unrecognizedAudio)
+                stopWithRecovery(run, reason: .recoveryCapacity,
+                                 failure: .recoveryAudioLimit)
                 return
             }
             run.frontier = max(run.frontier, stream.processedThrough)
@@ -874,7 +830,7 @@ public final class MinutesCoordinator {
         if stream.rotating {
             // A successful close may retract a tentative phrase without a final
             // replacement. Keep its audio and remove only the tentative text.
-            if run.destination == nil, stream.submittedThrough == stream.processedThrough,
+            if stream.submittedThrough == stream.processedThrough,
                stream.volatilePiece != nil {
                 guard applyStreamCandidate(stable: run.pieces, volatile: nil, run: run, stream: stream) else { return }
                 guard run.preserveGaps(stream.unresolvedAudio) else {
@@ -988,8 +944,8 @@ public final class MinutesCoordinator {
                 // This prefix has already left the assembler. Keep its source
                 // audio once before the stop path collects the remaining tail.
                 run.retainedAudio.append(contentsOf: gaps)
-                stopWithRecovery(run, reason: run.destination == nil ? .recoveryCapacity : .recognition,
-                                 failure: run.destination == nil ? .recoveryAudioLimit : .unrecognizedAudio)
+                stopWithRecovery(run, reason: .recoveryCapacity,
+                                 failure: .recoveryAudioLimit)
                 return
             }
             run.frontier = window.audioRange.upperBound
@@ -1072,7 +1028,7 @@ public final class MinutesCoordinator {
         case .success(let batch): missingAlignment = batch.pieces.isEmpty
         case .failure(let error): missingAlignment = error is WhisperKitTranscriber.TimingFailure
         }
-        if missingAlignment, run.destination == nil {
+        if missingAlignment {
             guard run.preserveGaps([window]) else {
                 stopWithRecovery(run, reason: .recoveryCapacity, failure: .recoveryAudioLimit)
                 return
@@ -1108,8 +1064,8 @@ public final class MinutesCoordinator {
         let gaps = MinutesAudioCoverage.uncoveredSound(in: window.audioRange, windows: [window],
                                                         covered: batch.alignedSpeech)
         guard run.preserveGaps(gaps, alignedSpeech: batch.alignedSpeech) else {
-            stopWithRecovery(run, reason: run.destination == nil ? .recoveryCapacity : .recognition,
-                                 failure: run.destination == nil ? .recoveryAudioLimit : .unrecognizedAudio)
+            stopWithRecovery(run, reason: .recoveryCapacity,
+                                 failure: .recoveryAudioLimit)
             return
         }
         run.processing = nil
@@ -1149,7 +1105,7 @@ public final class MinutesCoordinator {
                 // Leave the final recognition results to the one judgment at EOF.
                 guard run.stopReason == nil else { return }
                 // Retry failed inference only on new stable speech, never on a timer.
-                if run.judgmentFailed, run.destination == nil,
+                if run.judgmentFailed,
                    (run.pieces.last?.audioRange.upperBound ?? 0) > run.lastJudgedEnd {
                     run.judgmentFailed = false
                     run.confirmation.retryJudgment()
@@ -1345,23 +1301,6 @@ public final class MinutesCoordinator {
         }
     }
 
-    private func deliverNext(_ run: Run) {
-        guard !run.protected, !run.recoveryClaimed, protection.state.allowsRecording,
-              let destination = run.destination, let delivery = run.session.beginDelivery() else { return }
-        let outcome = destination.insert(delivery.entry.text) {
-            self.protection.state.allowsRecording && !run.protected && !run.recoveryClaimed
-        }
-        let sessionOutcome: MinutesSession<MinutesDestination?>.DeliveryOutcome
-        switch outcome {
-        case .written: sessionOutcome = .written
-        case .deferred: sessionOutcome = .deferred
-        case .uncertain: sessionOutcome = .uncertain
-        }
-        if run.session.finishDelivery(delivery, outcome: sessionOutcome), outcome == .written {
-            run.hasDeliveredText = true
-        }
-    }
-
     private func protectionChanged(_ state: MinutesProtection.State) {
         if !state.allowsRecording, let run {
             recorder.sealForProtection(id: run.id)
@@ -1370,7 +1309,6 @@ public final class MinutesCoordinator {
                 run.stopReason = .protection
                 run.stopFailure = nil
             }
-            run.session.suspendDelivery()
             // A synchronous protection callback can run inside start. Invalidate
             // the reservation now and close any late grant immediately on return.
             if !run.starting { stopCapture(run, protected: true) }

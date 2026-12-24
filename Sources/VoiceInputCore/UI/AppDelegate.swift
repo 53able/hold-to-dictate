@@ -594,7 +594,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             copyMinutesText(confirmed, label: "確定文", interaction: interaction)
         case .copyDraft:
-            guard let draft, minutes.claimRecovery()?.draft == draft else { return }
+            guard let draft, minutes.recovery()?.draft == draft else { return }
             copyMinutesText(draft, label: "下書き", interaction: interaction)
         case .saveAudio:
             saveMinutesAudio(interaction)
@@ -628,7 +628,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.nameFieldStringValue = "議事録の未認識音声.wav"
         guard minutesDialogs.run(panel, for: interaction, present: panel.runModal) == .OK,
               minutesRecoveryAuthorized(interaction), let url = panel.url,
-              let recovery = minutes.claimRecovery(), !recovery.audio.isEmpty else { return }
+              let recovery = minutes.recovery(), !recovery.audio.isEmpty else { return }
         do {
             try MinutesAudioExport.write(recovery.audio.map(\.clip), to: url) {
                 self.minutesRecoveryAuthorized(interaction)

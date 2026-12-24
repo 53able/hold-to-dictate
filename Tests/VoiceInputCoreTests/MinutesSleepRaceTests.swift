@@ -83,7 +83,7 @@ final class MinutesSleepRaceTests: XCTestCase {
             XCTAssertTrue((0...16_000).contains(retainedSilence))
             let expectedAudio = [Float](repeating: 0, count: max(0, retainedSilence)) + originals
             assertOriginalAudio(recovered, startsAt: recoveredStart, originals: expectedAudio)
-            XCTAssertEqual(coordinator.claimRecovery()?.audio.map(\.audioRange), recovered.map(\.audioRange))
+            XCTAssertEqual(coordinator.recovery()?.audio.map(\.audioRange), recovered.map(\.audioRange))
             XCTAssertTrue(coordinator.discardRecovery())
 
             try coordinator.start(mode: .silence(.init()), transcriber: Recognition(), language: "ja")

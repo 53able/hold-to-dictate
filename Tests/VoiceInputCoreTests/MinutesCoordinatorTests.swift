@@ -107,8 +107,7 @@ final class MinutesCoordinatorTests: XCTestCase {
         let protection = MinutesProtection(notifications: NotificationCenter(), lockProvider: lock)
         let coordinator = MinutesCoordinator(protection: protection, recorder: input, judge: nil,
                                              now: { ContinuousClock().now })
-        let target = TestTarget()
-        try coordinator.start(destination: target.destination, mode: .silence(.init()),
+        try coordinator.start(mode: .silence(.init()),
                               transcriber: recognition, language: "ja")
         input.addVoice()
         coordinator.update()
@@ -127,7 +126,7 @@ final class MinutesCoordinatorTests: XCTestCase {
 
         await recognition.reply("late result")
         await eventually { coordinator.discardRecovery() }
-        XCTAssertTrue(target.writes.isEmpty)
+        XCTAssertTrue(coordinator.confirmedMinutes == nil)
         XCTAssertEqual(input.stops, [true])
     }
 
@@ -138,27 +137,25 @@ final class MinutesCoordinatorTests: XCTestCase {
         let protection = MinutesProtection(notifications: NotificationCenter(), lockProvider: lock)
         let coordinator = MinutesCoordinator(protection: protection, recorder: input, judge: nil,
                                              now: { ContinuousClock().now })
-        let target = TestTarget()
-        try coordinator.start(destination: target.destination, mode: .silence(.init()),
+        try coordinator.start(mode: .silence(.init()),
                               transcriber: recognition, language: "ja")
         input.addVoice()
         coordinator.update()
         input.addSilence()
         coordinator.update()
         await recognition.waitUntilStarted()
-        XCTAssertTrue(target.writes.isEmpty)
-        XCTAssertFalse(coordinator.snapshot.hasDeliveredText)
+        XCTAssertTrue(coordinator.confirmedMinutes == nil)
 
         await recognition.reply("日程を決めます")
         await eventually {
             coordinator.update()
-            return !target.writes.isEmpty
+            return coordinator.confirmedMinutes != nil
         }
-        XCTAssertEqual(target.writes, ["日程を決めます"])
-        XCTAssertTrue(coordinator.snapshot.hasDeliveredText)
+        XCTAssertEqual(coordinator.confirmedMinutes, "日程を決めます")
         coordinator.stop()
         XCTAssertFalse(coordinator.snapshot.isFinishing)
-        XCTAssertNil(coordinator.recovery())
+        XCTAssertEqual(coordinator.recovery()?.pending, ["日程を決めます"])
+        XCTAssertTrue(coordinator.recovery()?.audio.isEmpty == true)
     }
 
     func testLocalMinutesStayAvailableWhileRecordingAndAfterSleepWithoutRestart() async throws {
@@ -309,8 +306,7 @@ final class MinutesCoordinatorTests: XCTestCase {
         let coordinator = MinutesCoordinator(protection: protection, recorder: input,
                                              judge: { request in await model.evaluate(request) },
                                              now: { instant })
-        let target = TestTarget()
-        try coordinator.start(destination: target.destination, mode: .contextual,
+        try coordinator.start(mode: .contextual,
                               transcriber: ImmediateRecognition(), language: "ja")
         input.addVoice()
         coordinator.update()
@@ -327,7 +323,7 @@ final class MinutesCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.recovery()?.draft, "日程については")
         await model.reply()
         await eventually { coordinator.discardRecovery() }
-        XCTAssertTrue(target.writes.isEmpty)
+        XCTAssertTrue(coordinator.confirmedMinutes == nil)
         XCTAssertEqual(input.stops, [false])
     }
 
@@ -525,8 +521,7 @@ final class MinutesCoordinatorTests: XCTestCase {
             judge: { .confirm(pieceCount: $0.stableCount, leadingBreak: .line) },
             now: { ContinuousClock().now }
         )
-        let target = TestTarget()
-        try coordinator.start(destination: target.destination, mode: .contextual,
+        try coordinator.start(mode: .contextual,
                               transcriber: recognition, language: "ja")
         input.addVoice()
         coordinator.update()
@@ -544,20 +539,20 @@ final class MinutesCoordinatorTests: XCTestCase {
         await recognition.progress(through: 0, revision: 5, retract: true)
         XCTAssertNil(coordinator.snapshot.draft)
         coordinator.update()
-        XCTAssertTrue(target.writes.isEmpty)
+        XCTAssertTrue(coordinator.confirmedMinutes == nil)
 
         await recognition.send("確定文", range: 0..<21_000, revision: 6, final: true, through: 21_000)
         await eventually {
             coordinator.update()
-            return !target.writes.isEmpty
+            return coordinator.confirmedMinutes != nil
         }
-        XCTAssertEqual(target.writes, ["確定文"])
+        XCTAssertEqual(coordinator.confirmedMinutes, "確定文")
         XCTAssertTrue(coordinator.snapshot.isRecording)
 
         coordinator.stop()
         await eventually { !coordinator.snapshot.isFinishing }
         assertCoverage(coordinator.recovery()?.audio, from: 21_000, through: 32_000)
-        XCTAssertEqual(target.writes, ["確定文"])
+        XCTAssertEqual(coordinator.confirmedMinutes, "確定文")
     }
 
     func testReplaySeparatesManualStreamCloseFailureFromNormalEndAndVerifiesTail() async throws {
@@ -619,8 +614,7 @@ final class MinutesCoordinatorTests: XCTestCase {
         let protection = MinutesProtection(notifications: NotificationCenter(), lockProvider: lock)
         let coordinator = MinutesCoordinator(protection: protection, recorder: input, judge: nil,
                                              now: { ContinuousClock().now })
-        let target = TestTarget()
-        try coordinator.start(destination: target.destination, mode: .silence(.init()),
+        try coordinator.start(mode: .silence(.init()),
                               transcriber: recognition, language: "ja")
         input.addVoice()
         coordinator.update()
@@ -630,13 +624,14 @@ final class MinutesCoordinatorTests: XCTestCase {
 
         await recognition.send("確定文", range: 0..<16_000, revision: 1, final: true, through: 16_000)
         coordinator.update()
-        XCTAssertTrue(target.writes.isEmpty)
+        XCTAssertTrue(coordinator.confirmedMinutes == nil)
         await recognition.progress(through: 32_000, revision: 2)
         coordinator.update()
-        XCTAssertEqual(target.writes, ["確定文"])
+        XCTAssertEqual(coordinator.confirmedMinutes, "確定文")
         coordinator.stop()
         await eventually { !coordinator.snapshot.isFinishing }
-        XCTAssertNil(coordinator.recovery())
+        XCTAssertEqual(coordinator.recovery()?.pending, ["確定文"])
+        XCTAssertTrue(coordinator.recovery()?.audio.isEmpty == true)
     }
 
     func testStreamingLockKeepsUnfinalizedAudioAndRejectsLaterUpdates() async throws {
@@ -646,8 +641,7 @@ final class MinutesCoordinatorTests: XCTestCase {
         let protection = MinutesProtection(notifications: NotificationCenter(), lockProvider: lock)
         let coordinator = MinutesCoordinator(protection: protection, recorder: input, judge: nil,
                                              now: { ContinuousClock().now })
-        let target = TestTarget()
-        try coordinator.start(destination: target.destination, mode: .silence(.init()),
+        try coordinator.start(mode: .silence(.init()),
                               transcriber: recognition, language: "ja")
         input.addVoice()
         coordinator.update()
@@ -660,7 +654,7 @@ final class MinutesCoordinatorTests: XCTestCase {
         assertCoverage(coordinator.recovery()?.audio, from: 0, through: 16_000)
         XCTAssertEqual(coordinator.recovery()?.draft, "保留")
         XCTAssertEqual(input.stops, [true])
-        XCTAssertTrue(target.writes.isEmpty)
+        XCTAssertTrue(coordinator.confirmedMinutes == nil)
     }
 
     func testQuietRotationKeepsMicrophoneAndRebasesNextStreamWithoutLosingAudio() async throws {
@@ -679,8 +673,7 @@ final class MinutesCoordinatorTests: XCTestCase {
             },
             now: { ContinuousClock().now }
         )
-        let target = TestTarget()
-        try coordinator.start(destination: target.destination, mode: .contextual,
+        try coordinator.start(mode: .contextual,
                               transcriber: recognition, language: "ja")
         input.addVoice()
         coordinator.update()
@@ -693,18 +686,19 @@ final class MinutesCoordinatorTests: XCTestCase {
         input.addSilence()
         coordinator.update()
         XCTAssertEqual(input.stops, [])
-        XCTAssertTrue(target.writes.isEmpty)
+        XCTAssertTrue(coordinator.confirmedMinutes == nil)
         await recognition.releaseFirstClose()
 
         await eventually {
             coordinator.update()
-            return !target.writes.isEmpty
+            return coordinator.confirmedMinutes != nil
         }
-        XCTAssertEqual(target.writes, ["日程は来週決めます"])
+        XCTAssertEqual(coordinator.confirmedMinutes, "日程は来週決めます")
         XCTAssertEqual(input.stops, [])
         coordinator.stop()
         await eventually { !coordinator.snapshot.isFinishing }
-        XCTAssertNil(coordinator.recovery())
+        XCTAssertEqual(coordinator.recovery()?.pending, ["日程は来週決めます"])
+        XCTAssertTrue(coordinator.recovery()?.audio.isEmpty == true)
     }
 
     func testSilenceFormattingDoesNotDelayRecognizerRotation() async throws {
@@ -941,8 +935,7 @@ final class MinutesCoordinatorTests: XCTestCase {
             protection: protection, recorder: input, judge: nil, now: { instant },
             activityFactory: activity.make
         )
-        let target = TestTarget()
-        try coordinator.start(destination: target.destination, mode: .silence(.init()),
+        try coordinator.start(mode: .silence(.init()),
                               transcriber: recognition, language: "ja")
         let rotations = 37
         for seconds in 0..<(rotations * 8) {
@@ -965,7 +958,7 @@ final class MinutesCoordinatorTests: XCTestCase {
         XCTAssertEqual(offset, sampleCounts.reduce(0, +))
         XCTAssertTrue(coordinator.snapshot.isRecording)
         XCTAssertTrue(input.stops.isEmpty)
-        XCTAssertTrue(target.writes.isEmpty)
+        XCTAssertTrue(coordinator.confirmedMinutes == nil)
 
         for seconds in (rotations * 8)...330 {
             instant = start.advanced(by: .seconds(seconds))
@@ -986,10 +979,6 @@ final class MinutesCoordinatorTests: XCTestCase {
 
     func testTimedBatchRejectsOutOfBoundsRangeWithoutFallingBackToUntimedText() async throws {
         try await assertUnreliableTimedBatchPreservesAudio(result: .outOfBounds, failure: .batchInvalidTranscript)
-    }
-
-    func testTimedBatchWithNoRecognizedWordsPreservesVoicedAudio() async throws {
-        try await assertUnreliableTimedBatchPreservesAudio(result: .empty, failure: .batchInvalidTranscript)
     }
 
     func testLocalTimedOutBatchKeepsOriginalAudioAndContinuesRecording() async throws {
@@ -1051,10 +1040,6 @@ final class MinutesCoordinatorTests: XCTestCase {
         XCTAssertTrue(audio[0].audioRange.upperBound <= audio[1].audioRange.lowerBound)
     }
 
-    func testPartialTimedBatchPreservesUnaccountedVoicedAudio() async throws {
-        try await assertUnreliableTimedBatchPreservesAudio(result: .partial, failure: .unrecognizedAudio)
-    }
-
     func testBatchRecognitionErrorPreservesAudioAndReportsFailureCategory() async throws {
         try await assertUnreliableTimedBatchPreservesAudio(result: .failed, failure: .batchFailed)
     }
@@ -1067,8 +1052,7 @@ final class MinutesCoordinatorTests: XCTestCase {
         let protection = MinutesProtection(notifications: NotificationCenter(), lockProvider: lock)
         let coordinator = MinutesCoordinator(protection: protection, recorder: input, judge: nil,
                                              now: { ContinuousClock().now })
-        let target = TestTarget()
-        try coordinator.start(destination: target.destination, mode: .silence(.init()),
+        try coordinator.start(mode: .silence(.init()),
                               transcriber: InvalidTimedBatchRecognition(result: result), language: "ja")
         input.addVoice()
         coordinator.update()
@@ -1077,7 +1061,7 @@ final class MinutesCoordinatorTests: XCTestCase {
 
         await eventually { coordinator.snapshot.stopReason == .recognition }
         XCTAssertEqual(coordinator.snapshot.stopFailure, failure)
-        XCTAssertTrue(target.writes.isEmpty)
+        XCTAssertTrue(coordinator.confirmedMinutes == nil)
         XCTAssertEqual(coordinator.recovery()?.audio.map(\.audioRange), [0..<21_120, 21_120..<32_000])
     }
 
@@ -1087,34 +1071,31 @@ final class MinutesCoordinatorTests: XCTestCase {
         let protection = MinutesProtection(notifications: NotificationCenter(), lockProvider: lock)
         let coordinator = MinutesCoordinator(protection: protection, recorder: input, judge: nil,
                                              now: { ContinuousClock().now })
-        let target = TestTarget()
         input.onStart = { lock.send(.locked) }
         input.samplesBeforeStartCallback = [Float](repeating: 0.04, count: 4_800)
         input.samplesAfterStartCallback = [Float](repeating: 0.08, count: 1_600)
-        XCTAssertThrowsError(try coordinator.start(destination: target.destination, mode: .silence(.init()),
+        XCTAssertThrowsError(try coordinator.start(mode: .silence(.init()),
                                                     transcriber: ImmediateRecognition(), language: "ja"))
         XCTAssertEqual(input.stops, [true])
         XCTAssertFalse(coordinator.snapshot.isRecording)
         XCTAssertEqual(coordinator.snapshot.stopReason, .protection)
         XCTAssertTrue(coordinator.snapshot.hasRetainedContent)
         XCTAssertFalse(coordinator.snapshot.hasRecovery)
-        XCTAssertNil(coordinator.claimRecovery())
+        XCTAssertNil(coordinator.recovery())
         lock.send(.unlocked)
-        let audio = coordinator.claimRecovery()?.audio
+        let audio = coordinator.recovery()?.audio
         assertCoverage(audio, from: 0, through: 4_800)
         XCTAssertEqual(audio?.flatMap { $0.clip.samples }, [Float](repeating: 0.04, count: 4_800))
         XCTAssertFalse(coordinator.snapshot.isRecording)
     }
 
-    func testClaimingPendingTextPreventsAutomaticDeliveryAfterCopy() async throws {
+    func testRepeatedRecoveryReturnsTheSameConfirmedText() async throws {
         let input = TestCapture()
         let lock = TestLockProvider()
         let protection = MinutesProtection(notifications: NotificationCenter(), lockProvider: lock)
         var instant = ContinuousClock().now
         let coordinator = MinutesCoordinator(protection: protection, recorder: input, judge: nil, now: { instant })
-        let target = TestTarget()
-        target.writable = false
-        try coordinator.start(destination: target.destination, mode: .silence(.init()),
+        try coordinator.start(mode: .silence(.init()),
                               transcriber: ImmediateRecognition(), language: "ja")
         input.addVoice()
         coordinator.update()
@@ -1129,12 +1110,11 @@ final class MinutesCoordinatorTests: XCTestCase {
             coordinator.update()
             return !coordinator.snapshot.isFinishing
         }
-        XCTAssertEqual(coordinator.claimRecovery()?.pending, ["日程については"])
-        target.writable = true
+        XCTAssertEqual(coordinator.recovery()?.pending, ["日程については"])
         instant = instant.advanced(by: .seconds(2))
         coordinator.update()
-        XCTAssertTrue(target.writes.isEmpty)
-        XCTAssertEqual(coordinator.claimRecovery()?.pending, ["日程については"])
+        XCTAssertEqual(coordinator.confirmedMinutes, "日程については")
+        XCTAssertEqual(coordinator.recovery()?.pending, ["日程については"])
         XCTAssertTrue(coordinator.discardRecovery())
     }
 
@@ -1176,8 +1156,7 @@ final class MinutesCoordinatorTests: XCTestCase {
         let protection = MinutesProtection(notifications: NotificationCenter(), lockProvider: lock)
         var instant = ContinuousClock().now
         let coordinator = MinutesCoordinator(protection: protection, recorder: input, judge: nil, now: { instant })
-        let target = TestTarget()
-        try coordinator.start(destination: target.destination, mode: .silence(.init()),
+        try coordinator.start(mode: .silence(.init()),
                               transcriber: recognizer, language: "ja")
         input.addVoice()
         coordinator.update()
@@ -1190,16 +1169,16 @@ final class MinutesCoordinatorTests: XCTestCase {
         XCTAssertFalse(coordinator.snapshot.isFinishing)
         XCTAssertEqual(coordinator.snapshot.stopReason, .manual)
         XCTAssertNil(coordinator.snapshot.stopFailure)
-        assertCoverage(coordinator.claimRecovery()?.audio, from: 0, through: 32_000)
+        assertCoverage(coordinator.recovery()?.audio, from: 0, through: 32_000)
         XCTAssertTrue(coordinator.discardRecovery())
-        XCTAssertThrowsError(try coordinator.start(destination: target.destination, mode: .silence(.init()),
+        XCTAssertThrowsError(try coordinator.start(mode: .silence(.init()),
                                                     transcriber: ImmediateRecognition(), language: "ja"))
         await recognizer.reply("late")
         await eventually {
-            (try? coordinator.start(destination: target.destination, mode: .silence(.init()),
+            (try? coordinator.start(mode: .silence(.init()),
                                     transcriber: ImmediateRecognition(), language: "ja")) != nil
         }
-        XCTAssertTrue(target.writes.isEmpty)
+        XCTAssertTrue(coordinator.confirmedMinutes == nil)
         coordinator.stop()
     }
 
@@ -1215,8 +1194,7 @@ final class MinutesCoordinatorTests: XCTestCase {
             protection: protection, recorder: input, judge: nil, now: { instant },
             activityFactory: activity.make
         )
-        let target = TestTarget()
-        try coordinator.start(destination: target.destination, mode: .silence(.init()),
+        try coordinator.start(mode: .silence(.init()),
                               transcriber: recognizer, language: "ja")
         for seconds in 0..<328 {
             instant = start.advanced(by: .seconds(seconds))
@@ -1269,8 +1247,7 @@ final class MinutesCoordinatorTests: XCTestCase {
             protection: protection, recorder: input, judge: nil, now: { instant },
             activityFactory: { _, _ in throw DetectorFailure.unavailable }
         )
-        let target = TestTarget()
-        try coordinator.start(destination: target.destination, mode: .silence(.init()),
+        try coordinator.start(mode: .silence(.init()),
                               transcriber: recognition, language: "ja")
         XCTAssertTrue(coordinator.snapshot.activityMonitoringDegraded)
         instant = start.advanced(by: .seconds(329))
@@ -1286,7 +1263,7 @@ final class MinutesCoordinatorTests: XCTestCase {
         await recognition.reply("late speech")
         await eventually {
             coordinator.update()
-            return !target.writes.isEmpty
+            return coordinator.confirmedMinutes != nil
         }
         XCTAssertTrue(coordinator.snapshot.activityMonitoringDegraded)
         instant = start.advanced(by: .seconds(3_600))
@@ -1413,8 +1390,7 @@ final class MinutesCoordinatorTests: XCTestCase {
             protection: protection, recorder: input, judge: nil, now: { instant },
             activityFactory: activity.make
         )
-        let target = TestTarget()
-        try coordinator.start(destination: target.destination, mode: .silence(.init()),
+        try coordinator.start(mode: .silence(.init()),
                               transcriber: ImmediateRecognition(), language: "ja")
         for seconds in 0...329 {
             instant = start.advanced(by: .seconds(seconds))
@@ -1448,8 +1424,7 @@ final class MinutesCoordinatorTests: XCTestCase {
             protection: protection, recorder: input, judge: nil, now: { instant },
             activityFactory: activity.make
         )
-        let target = TestTarget()
-        try coordinator.start(destination: target.destination, mode: .silence(.init()),
+        try coordinator.start(mode: .silence(.init()),
                               transcriber: ImmediateRecognition(), language: "ja")
 
         for (time, result, degraded): (Int, MinutesVoiceActivityUpdate.State, Bool) in [
@@ -1469,7 +1444,7 @@ final class MinutesCoordinatorTests: XCTestCase {
         coordinator.update()
         activity.send(.nonSpeech, range: try XCTUnwrap(activity.submitted.last))
         XCTAssertFalse(coordinator.snapshot.activityMonitoringDegraded)
-        XCTAssertTrue(target.writes.isEmpty)
+        XCTAssertTrue(coordinator.confirmedMinutes == nil)
         lock.send(.locked)
     }
 
@@ -1485,8 +1460,7 @@ final class MinutesCoordinatorTests: XCTestCase {
                 return activity
             }
         )
-        let target = TestTarget()
-        try coordinator.start(destination: target.destination, mode: .silence(.init()),
+        try coordinator.start(mode: .silence(.init()),
                               transcriber: ImmediateRecognition(), language: "ja")
         input.onPeek = {
             input.onPeek = nil
@@ -1570,16 +1544,20 @@ final class MinutesCoordinatorTests: XCTestCase {
         let protection = MinutesProtection(notifications: NotificationCenter(), lockProvider: lock)
         let coordinator = MinutesCoordinator(protection: protection, recorder: input, judge: nil,
                                              now: { ContinuousClock().now })
-        let target = TestTarget()
-        try coordinator.start(destination: target.destination, mode: .silence(.init()),
+        try coordinator.start(mode: .silence(.init()),
                               transcriber: recognition, language: "ja")
         input.addVoice()
         coordinator.update()
         await recognition.waitUntilReceived(16_000)
         await recognition.progress(through: 16_000, revision: 1)
-        XCTAssertEqual(coordinator.snapshot.stopReason, .recognition)
-        assertCoverage(coordinator.claimRecovery()?.audio, from: 0, through: 16_000)
-        XCTAssertTrue(target.writes.isEmpty)
+        XCTAssertTrue(coordinator.snapshot.isRecording)
+        coordinator.stop()
+        await eventually {
+            coordinator.update()
+            return !coordinator.snapshot.isFinishing
+        }
+        assertCoverage(coordinator.recovery()?.audio, from: 0, through: 16_000)
+        XCTAssertNil(coordinator.confirmedMinutes)
     }
 
     func testCaptureBacklogReportsCapacitySource() throws {
@@ -1873,24 +1851,7 @@ private final class TestVoiceActivity: MinutesVoiceActivity {
     }
 }
 
-@MainActor
-private final class TestTarget {
-    private(set) var writes: [String] = []
-    var writable = true
-    private var state = MinutesDestination.Snapshot(text: "", selection: NSRange(location: 0, length: 0))
 
-    var destination: MinutesDestination {
-        .init(displayName: "Editor", initial: state, read: { [weak self] in
-            guard let self, writable else { return nil }
-            return state
-        }) { [weak self] text, isAuthorized in
-            guard isAuthorized(), let self, writable, let after = state.inserting(text) else { return .skipped }
-            writes.append(text)
-            state = after
-            return .accepted
-        }
-    }
-}
 
 private actor DelayedRecognition: Transcriber {
     private var answer: CheckedContinuation<String, Never>?
