@@ -37,6 +37,10 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let recoveryItem = NSMenuItem()
     private let minutesSettings = MinutesSettingsMenu()
     private var recordingTitle = ""
+    /// Where minutes are being entered, or how many entries still wait after recording stops.
+    private var deliveryTitle = ""
+    /// Explains the warning mark beside the recording time.
+    private var recordingToolTip: String?
     private var statusView: StatusViewModel?
     private var renderedIcon: StatusIcon?
     private var noticeVisible = false
@@ -167,6 +171,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     func renderMinutes(
         recording: Bool,
         elapsed: String?,
+        delivery: String?,
         reason: String?,
         recovery: MinutesRecoveryDisplay?,
         settings: AppSettings
@@ -179,7 +184,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         recoveryItem.title = recovery.map { "アプリ内議事録を確認…（\($0.summary)）" } ?? "アプリ内議事録を確認…"
         recoveryItem.isHidden = recovery == nil
         recoveryItem.isEnabled = recovery != nil
-        recordingTitle = recording ? " ● 録音中 " + (elapsed ?? "00:00") + (reason == nil ? "" : " ⚠︎") : ""
+        recordingTitle = recording ? " ● 録音中 " + (elapsed ?? "00:00")
+            + (reason == nil ? "" : " ⚠︎") : ""
+        deliveryTitle = delivery.map { " " + $0 } ?? ""
+        recordingToolTip = recording ? reason : nil
+        if !noticeVisible { statusItem.button?.toolTip = recordingToolTip }
         renderButtonTitle()
         minutesSettings.render(overlayEnabled: settings.minutesOverlay, silence: settings.minutesSilence,
                                shortcut: settings.minutesShortcut)
@@ -188,7 +197,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private func renderButtonTitle() {
         guard let button = statusItem.button else { return }
         button.imagePosition = .imageLeft
-        button.title = recordingTitle + (noticeVisible ? " ⚠︎" : "")
+        button.title = recordingTitle + deliveryTitle + (noticeVisible ? " ⚠︎" : "")
         guard let icon = recordingTitle.isEmpty ? statusView?.icon : .recording else { return }
         let description = "HoldToDictate " + (recordingTitle.isEmpty ? statusView?.text ?? "" : "議事録を録音中")
         if renderedIcon != icon || button.image?.accessibilityDescription != description {
@@ -240,7 +249,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             guard !Task.isCancelled else { return }
             self?.noticeVisible = false
             self?.renderButtonTitle()
-            self?.statusItem.button?.toolTip = nil
+            self?.statusItem.button?.toolTip = self?.recordingToolTip
         }
     }
 
