@@ -503,7 +503,9 @@ final class MinutesCoordinatorTests: XCTestCase {
         XCTAssertFalse(coordinator.snapshot.judgmentFailed)
         XCTAssertNil(coordinator.confirmedMinutes)
         XCTAssertTrue(coordinator.setMode(.contextual))
+        XCTAssertTrue(coordinator.snapshot.judgmentFailed)
         coordinator.stop()
+        XCTAssertTrue(coordinator.snapshot.judgmentFailed)
         XCTAssertFalse(coordinator.snapshot.isFinishing)
         XCTAssertEqual(coordinator.recovery()?.draft, "日程については")
 
@@ -596,7 +598,7 @@ final class MinutesCoordinatorTests: XCTestCase {
 
             XCTAssertEqual(input.stopRequests, [false])
             XCTAssertEqual(coordinator.snapshot.stopReason, .manual)
-            XCTAssertNil(coordinator.snapshot.stopFailure)
+            XCTAssertEqual(coordinator.snapshot.stopFailure, holdAtEOF ? .streamCloseTimeout : nil)
             XCTAssertFalse(coordinator.snapshot.judgmentFailed)
             XCTAssertEqual(finalRequests, 0)
             XCTAssertEqual(terminals, [holdAtEOF ? .recovery : .normal])
@@ -1168,7 +1170,7 @@ final class MinutesCoordinatorTests: XCTestCase {
         coordinator.update()
         XCTAssertFalse(coordinator.snapshot.isFinishing)
         XCTAssertEqual(coordinator.snapshot.stopReason, .manual)
-        XCTAssertNil(coordinator.snapshot.stopFailure)
+        XCTAssertEqual(coordinator.snapshot.stopFailure, .batchTimeout)
         assertCoverage(coordinator.recovery()?.audio, from: 0, through: 32_000)
         XCTAssertTrue(coordinator.discardRecovery())
         XCTAssertThrowsError(try coordinator.start(mode: .silence(.init()),
@@ -1560,6 +1562,48 @@ final class MinutesCoordinatorTests: XCTestCase {
         XCTAssertNil(coordinator.confirmedMinutes)
     }
 
+    func testCaptureFailureStopsOnceAndRetainsAdmittedAudio() async throws {
+        let input = TestCapture()
+        let coordinator = MinutesCoordinator(
+            protection: MinutesProtection(notifications: NotificationCenter(), permitsSleepOnly: true),
+            recorder: input, judge: nil, now: { .now }
+        )
+        try coordinator.start(mode: .silence(.init()), transcriber: ImmediateRecognition(), language: "ja")
+        let samples = [Float](repeating: 0.012, count: 960)
+        input.addSamples(samples)
+        input.captureFailed = true
+        coordinator.update()
+        await eventually {
+            coordinator.update()
+            return !coordinator.snapshot.isFinishing
+        }
+        XCTAssertEqual(coordinator.snapshot.stopReason, .recognition)
+        XCTAssertEqual(coordinator.snapshot.stopFailure, .captureFailed)
+        XCTAssertEqual(input.stopRequests, [false])
+        XCTAssertEqual(coordinator.recovery()?.audio.flatMap { $0.clip.samples }, samples)
+    }
+
+    func testCaptureFailureDuringManualStopRetainsTheTriggerAndReportsTheFailure() async throws {
+        let input = TestCapture()
+        let coordinator = MinutesCoordinator(
+            protection: MinutesProtection(notifications: NotificationCenter(), permitsSleepOnly: true),
+            recorder: input, judge: nil, now: { .now }
+        )
+        try coordinator.start(mode: .silence(.init()), transcriber: ImmediateRecognition(), language: "ja")
+        let samples = [Float](repeating: 0.012, count: 960)
+        input.addSamples(samples)
+        input.onStop = { [weak input] in input?.captureFailed = true }
+        coordinator.stop()
+        await eventually {
+            coordinator.update()
+            return !coordinator.snapshot.isFinishing
+        }
+        XCTAssertEqual(coordinator.snapshot.stopReason, .manual)
+        XCTAssertEqual(coordinator.snapshot.stopFailure, .captureFailed)
+        XCTAssertEqual(input.stopRequests, [false])
+        XCTAssertEqual(coordinator.recovery()?.audio.flatMap { $0.clip.samples }, samples)
+    }
+
     func testCaptureBacklogReportsCapacitySource() throws {
         let input = TestCapture()
         let coordinator = MinutesCoordinator(
@@ -1741,6 +1785,7 @@ final class TestCapture: MinutesAudioCapturing {
     private var recording = false
     var onStart: (() -> Void)?
     var onPeek: (() -> Void)?
+    var captureFailed = false
     var onStop: (() -> Void)?
     var samplesBeforeStartCallback: [Float] = []
     var samplesAfterStartCallback: [Float] = []
@@ -1769,7 +1814,7 @@ final class TestCapture: MinutesAudioCapturing {
     func status(id: UUID) -> ContinuousRecordingStatus? {
         guard id == self.id else { return nil }
         return .init(isRecording: recording, capacityReached: buffer.capacityReached,
-                     captureFailed: false, pendingSampleCount: buffer.count, capturedThrough: buffer.endOffset)
+                     captureFailed: captureFailed, pendingSampleCount: buffer.count, capturedThrough: buffer.endOffset)
     }
 
     func peek(id: UUID, from offset: Int, maxSamples: Int) -> ContinuousAudioWindow? {

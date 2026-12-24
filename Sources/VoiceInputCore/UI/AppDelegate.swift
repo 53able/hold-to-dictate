@@ -450,7 +450,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let snapshot = minutes.snapshot
         if !snapshot.allowsRecording { minutesDialogs.invalidate() }
         if snapshot.isRecording { lastMinutesStopReason = nil }
-        if snapshot.allowsRecording, let reason = snapshot.stopReason, reason != lastMinutesStopReason {
+        if snapshot.allowsRecording, !snapshot.isFinishing,
+           let reason = snapshot.stopReason, reason != lastMinutesStopReason {
             lastMinutesStopReason = reason
             let message: String
             switch reason {
@@ -462,7 +463,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case .recoveryCapacity: message = "未認識音声の保存上限に達したため議事録を停止しました。停止後に音声を回収できます"
             case .recognition: message = "認識を続けられなかったため議事録を停止しました"
             }
-            showNotice(message)
+            if snapshot.stopFailure == .captureFailed {
+                showNotice("マイクの入力が途絶えたため議事録を停止しました。収録済みの内容は回収できます")
+            } else if snapshot.stopFailure != nil, reason == .manual || reason == .inactivity || reason == .duration {
+                showNotice(message + "。最後まで音声を認識できませんでした。未認識の音声は回収できます")
+            } else if snapshot.judgmentFailed {
+                showNotice(message + "。文章の確定に失敗しました。下書きを回収できます")
+            } else {
+                showNotice(message)
+            }
         }
         let elapsed = snapshot.startedAt.map { startedAt in
             let seconds = max(0, Int(startedAt.duration(to: .now).components.seconds))

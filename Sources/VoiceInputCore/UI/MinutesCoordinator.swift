@@ -416,7 +416,7 @@ public final class MinutesCoordinator {
             startedAt: run?.policy.startedAt,
             warning: allowed ? warning : nil,
             stopReason: run?.stopReason,
-            stopFailure: run?.stopFailure,
+            stopFailure: allowed ? run?.stopFailure : nil,
             destinationName: allowed ? run.map { _ in "アプリ内議事録" } : nil,
             pendingCount: allowed ? (run?.session.pending.count ?? 0) : 0,
             activityMonitoringDegraded: allowed && run?.stopReason == nil && run?.activityMonitoringDegraded == true,
@@ -491,7 +491,7 @@ public final class MinutesCoordinator {
         }
         run.confirmation.setMode(mode)
         if changed, mode != .contextual { judgmentPrewarming?(false) }
-        run.judgmentFailed = false
+        run.judgmentFailed = mode == .contextual && judgment != nil && run.judgmentTimedOut
         confirmAvailable(run)
         if changed { prewarmJudgment(for: run) }
         publish()
@@ -1237,10 +1237,15 @@ public final class MinutesCoordinator {
     }
 
     private func beginStop(_ run: Run, reason: StopReason, failure: StopFailure? = nil) {
+        if run.stopFailure == nil, !run.protected {
+            run.stopFailure = failure ?? (recorder.status(id: run.id)?.captureFailed == true ? .captureFailed : nil)
+        }
         guard run.stopReason == nil else { return }
         run.stopReason = reason
-        run.stopFailure = failure
         stopCapture(run, protected: false)
+        if run.stopFailure == nil, !run.protected, recorder.status(id: run.id)?.captureFailed == true {
+            run.stopFailure = .captureFailed
+        }
         judgmentPrewarming?(false)
         stopVoiceActivity(run)
         if let deadline = run.processingDeadline {
@@ -1265,6 +1270,8 @@ public final class MinutesCoordinator {
         observeRecognitionEnd(.normal, for: run)
         confirmAvailable(run, final: true)
         if run.confirmation.mode == .contextual, run.judgmentDeadline != nil, !run.judgmentFailed { return }
+        if run.confirmation.mode == .contextual, judgment != nil, run.judgmentTimedOut,
+           !run.pieces.isEmpty { run.judgmentFailed = true }
         run.session.closeConfirmation()
         run.finished = true
         if let diagnostics = run.confirmation.replayCandidateDiagnostics {
