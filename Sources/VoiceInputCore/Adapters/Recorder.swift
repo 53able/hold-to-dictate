@@ -229,7 +229,7 @@ enum MicrophoneResampler {
     }
 
     private static func output(_ converter: AVAudioConverter, format: AVAudioFormat,
-                               capacity: AVAudioFrameCount, input: AVAudioConverterInputBlock) -> [Float]? {
+                               capacity: AVAudioFrameCount, input: @escaping AVAudioConverterInputBlock) -> [Float]? {
         guard let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return nil }
         var error: NSError?
         let status = converter.convert(to: out, error: &error, withInputFrom: input)
