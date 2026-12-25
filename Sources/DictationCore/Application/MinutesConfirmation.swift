@@ -153,7 +153,10 @@ public struct MinutesConfirmation: Sendable {
     /// The draft as it would be sent, without the line breaks that are still undecided.
     public func draft(_ transform: Transform) -> String? {
         guard !pieces.isEmpty else { return nil }
-        let text = TranscriptJoiner.join(Self.transformed(pieces.map(\.text), by: transform))
+        var text = ""
+        for part in Self.transformed(pieces.map(\.text), by: transform) where !Self.isBlank(part) {
+            text += Self.sameLineSeparator(after: text, before: part) + part
+        }
         return text.isEmpty ? nil : text
     }
 
@@ -388,9 +391,20 @@ public struct MinutesConfirmation: Sendable {
         return result.count == texts.count ? result : texts
     }
 
-    /// A paragraph break is kept. Otherwise the break in front of a dropped sentence stays.
+    private static func isBlank(_ text: String) -> Bool {
+        text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// The breaks around a dropped sentence become one: the stronger of the two.
     private static func merged(_ first: Break?, _ second: Break?) -> Break? {
-        first == .paragraph || second == .paragraph ? .paragraph : first ?? second
+        guard let first, let second else { return first ?? second }
+        return first.rawValue.count >= second.rawValue.count ? first : second
+    }
+
+    private static func sameLineSeparator(after previous: String, before next: String) -> String {
+        // A replacement can bring its own space.
+        guard previous.last?.isWhitespace != true, next.first?.isWhitespace != true else { return "" }
+        return TranscriptJoiner.separator(after: previous, before: next)
     }
 
     /// The text to send and the break left over when its last sentences were dropped.
@@ -440,12 +454,11 @@ public struct MinutesConfirmation: Sendable {
         var pending = carriedBreak
         for (unit, transformed) in zip(units, texts) {
             pending = Self.merged(pending, unit.boundary)
-            let content = transformed.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !content.isEmpty else { continue }
+            guard !Self.isBlank(transformed) else { continue }
             // The spacing follows the text that is sent, not the recognized text.
-            if let last { text += separator(pending, after: last, before: content) }
-            text += content
-            last = content
+            if let last { text += separator(pending, after: last, before: transformed) }
+            text += transformed
+            last = transformed
             pending = nil
         }
         return (text, pending)
@@ -453,8 +466,7 @@ public struct MinutesConfirmation: Sendable {
 
     private func separator(_ boundary: Break?, after previous: String, before next: String) -> String {
         guard boundary == .sameLine else { return boundary?.rawValue ?? "" }
-        return TranscriptJoiner.separator(after: previous.trimmingCharacters(in: .whitespacesAndNewlines),
-                                          before: next.trimmingCharacters(in: .whitespacesAndNewlines))
+        return Self.sameLineSeparator(after: previous, before: next)
     }
 
     private func sentenceBreak(after text: String, endingAt end: Int, before next: Piece,

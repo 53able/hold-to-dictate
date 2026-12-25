@@ -33,26 +33,34 @@ public enum CorrectionRules {
         let table = entries.filter(isUsable).sorted { $0.wrong.count > $1.wrong.count }
         guard !table.isEmpty else { return parts }
         // Per part, so that characters of two parts never merge into one.
-        let pieces = parts.map(Array.init)
-        let chars = pieces.flatMap { $0 }
+        var chars: [Character] = []
+        var owner: [Int] = []
+        // The space that joining puts between two ASCII words. It is matched but never written:
+        // the caller decides the spacing again from the replaced text.
+        var joint: [Bool] = []
+        for (index, part) in parts.enumerated() {
+            if let last = chars.last, let first = part.first, !last.isWhitespace, !first.isWhitespace,
+               !TranscriptJoiner.separator(after: String(last), before: String(first)).isEmpty {
+                chars.append(" ")
+                owner.append(index)
+                joint.append(true)
+            }
+            chars += part
+            owner += [Int](repeating: index, count: part.count)
+            joint += [Bool](repeating: false, count: part.count)
+        }
         let patterns = table.map { (Array($0.wrong), $0.right) }
         var out = [String](repeating: "", count: parts.count)
-        var part = 0
-        var partEnd = pieces.first?.count ?? 0
         var i = 0
         outer: while i < chars.count {
-            while i >= partEnd {
-                part += 1
-                partEnd += pieces[part].count
-            }
             for (pattern, right) in patterns where i + pattern.count <= chars.count {
                 if chars[i..<(i + pattern.count)].elementsEqual(pattern) {
-                    out[part] += right
+                    out[owner[i]] += right
                     i += pattern.count
                     continue outer
                 }
             }
-            out[part].append(chars[i])
+            if !joint[i] { out[owner[i]].append(chars[i]) }
             i += 1
         }
         return out

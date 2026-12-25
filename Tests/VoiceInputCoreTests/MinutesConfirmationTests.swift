@@ -379,6 +379,13 @@ final class MinutesConfirmationTests: XCTestCase {
             (["ブイエス", "Code"], ["ブイエス": "VS"], "VS Code"),
             (["VS", "コードを開きます"], ["コード": "Code"], "VS Codeを開きます"),
             (["スカイ", "タイムを始めます。"], ["スカイタイム": "スカイダイブ"], "スカイダイブを始めます。"),
+            // The space between two English words is part of what an entry matches.
+            (["clawed", "code を使う"], ["clawed code": "Claude Code"], "Claude Code を使う"),
+            (["we go to", "day one"], ["today": "Today"], "we go to day one"),
+            // A space that the entry brings stays, and is not doubled.
+            (["エーアイ", "開発"], ["エーアイ": "AI "], "AI 開発"),
+            (["私は", "エーアイ"], ["エーアイ": " AI"], "私は AI"),
+            (["エーアイ", "Code"], ["エーアイ": "AI "], "AI Code"),
             // A word is not matched across a line break.
             (["始めます。", "予定を話します。"], ["ます。予定": "ます。本日の予定"], "始めます。\n予定を話します。")
         ]
@@ -403,7 +410,8 @@ final class MinutesConfirmationTests: XCTestCase {
             ([.line, .line], "始めます。\n次の話です。"),
             ([.paragraph, .line], "始めます。\n\n次の話です。"),
             ([.line, .paragraph], "始めます。\n\n次の話です。"),
-            ([.sameLine, .line], "始めます。次の話です。")
+            ([.sameLine, .line], "始めます。\n次の話です。"),
+            ([.sameLine, .sameLine], "始めます。次の話です。")
         ]
         for (breaks, expected) in cases {
             var confirmation = Confirmation(mode: .contextual)
@@ -447,13 +455,17 @@ final class MinutesConfirmationTests: XCTestCase {
     func testSilenceModeDropsTextEmptiedByTheTransform() {
         var confirmation = Confirmation(mode: .silence(.init()))
         var output: [String] = []
-        let pieces = [Confirmation.Piece(audioRange: 0..<16_000, text: "ブイエス"),
-                      Confirmation.Piece(audioRange: 16_000..<32_000, text: "Codeを開きます。えっとです。")]
-        confirmation.replaceCandidate(pieces, stableCount: 2, revision: 1)
+        let texts = ["ブイエス", "Codeを開きます。えっとです。", "the API", "えっと", "PDF"]
+        let pieces = texts.enumerated().map { index, text in
+            Confirmation.Piece(audioRange: (index * 16_000)..<((index + 1) * 16_000), text: text)
+        }
+        confirmation.replaceCandidate(pieces, stableCount: pieces.count, revision: 1)
         XCTAssertEqual(confirmation.confirmSilence(
-            through: 32_000, final: true, transform: dictionary(["ブイエス": "VS", "えっとです。": " "])) { text, _ in
+            through: 80_000, final: true, transform: dictionary(["ブイエス": "VS", "えっとです。": " ", "えっと": " "])
+        ) { text, _ in
             output.append(text); return true
         }, 1)
-        XCTAssertEqual(output, ["VS Codeを開きます。"])
+        // The entry asks for a space where it matched inside a text. A text that is only that space is dropped.
+        XCTAssertEqual(output, ["VS Codeを開きます。 the API PDF"])
     }
 }

@@ -1065,7 +1065,7 @@ final class MinutesCoordinatorTests: XCTestCase {
         }
     }
 
-    func testDictionaryBlankingTheFirstSentenceKeepsTheWordsApart() async throws {
+    func testDictionaryBlankingTheFirstSentenceKeepsItsLineBreak() async throws {
         let entries = [DictionaryEntry(wrong: "OKです。", right: " ")]
         let text = try await editorText(["we use the API", "OKです。PDFを共有します。", "以上です。"],
                                         transform: { CorrectionRules.apply(parts: $0, entries: entries) },
@@ -1074,7 +1074,8 @@ final class MinutesCoordinatorTests: XCTestCase {
                                                      leadingBreak: request.previousText == nil ? .line :
                                                          (request.pieces[0].text == "以上です。" ? .paragraph : .sameLine))
                                         })
-        XCTAssertEqual(text, "we use the API PDFを共有します。\n\n以上です。")
+        // The line break that followed the blanked sentence stays.
+        XCTAssertEqual(text, "we use the API\nPDFを共有します。\n\n以上です。")
     }
 
     func testDraftShowsTheTextAfterTheDictionary() async throws {
