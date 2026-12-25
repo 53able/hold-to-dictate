@@ -61,6 +61,54 @@ final class MinutesPresentationTests: XCTestCase {
     }
 
     @MainActor
+    func testLongDraftShowsItsEndWithinThreeLines() throws {
+        let font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        let short = "来週のリリースは金曜日を予定しています"
+        XCTAssertEqual(MinutesOverlay.draftTail(short, lines: 3, width: 347, font: font), short)
+
+        let drafts = [(1...40).map { "\($0)番目の発話です" }.joined(),
+                      (1...80).map { "sentence number \($0)" }.joined(separator: " ")]
+        for long in drafts {
+            let tail = MinutesOverlay.draftTail(long, lines: 3, width: 347, font: font)
+            XCTAssertTrue(tail.hasPrefix("…"))
+            XCTAssertTrue(long.hasSuffix(tail.dropFirst()), "The latest speech must stay visible")
+            // It fills the lines: the result fits as it is, and is longer than two lines.
+            XCTAssertEqual(MinutesOverlay.draftTail(tail, lines: 3, width: 347, font: font), tail)
+            XCTAssertNotEqual(MinutesOverlay.draftTail(tail, lines: 2, width: 347, font: font), tail)
+            // A label of the overlay's width wraps it into three lines, so it cuts nothing more.
+            let label = NSTextField(wrappingLabelWithString: tail)
+            label.preferredMaxLayoutWidth = 355
+            let line = NSTextField(wrappingLabelWithString: "あ").fittingSize.height
+            XCTAssertEqual(label.fittingSize.height, line * 3, accuracy: 1)
+        }
+
+        _ = NSApplication.shared
+        var captured: NSPanel?
+        let overlay = MinutesOverlay(showPanel: { captured = $0 })
+        defer { overlay.hide() }
+        overlay.render(status: "録音中", draft: drafts[0], activityNote: nil, warning: nil, showPreview: true)
+        func labels(in view: NSView) -> [String] {
+            ((view as? NSTextField).map { [$0.stringValue] } ?? []) + view.subviews.flatMap(labels)
+        }
+        let shown = labels(in: try XCTUnwrap(captured?.contentView))
+        XCTAssertTrue(shown.contains { $0.hasPrefix("…") && $0.hasSuffix("40番目の発話です") }, "\(shown)")
+        overlay.render(status: "録音中", draft: short, activityNote: nil, warning: nil, showPreview: true)
+        XCTAssertTrue(labels(in: try XCTUnwrap(captured?.contentView)).contains(short))
+    }
+
+    @MainActor
+    func testRecoveredTranscriptIsLargeScrollsAndCannotBeSelected() throws {
+        let scroll = MinutesController.transcriptScrollView(String(repeating: "議事録の本文です。\n", count: 200))
+        XCTAssertEqual(scroll.frame.size, NSSize(width: 560, height: 360))
+        let text = try XCTUnwrap(scroll.documentView as? NSTextView)
+        XCTAssertFalse(text.isSelectable)
+        XCTAssertFalse(text.isEditable)
+        text.sizeToFit()
+        XCTAssertGreaterThan(text.frame.height, scroll.contentSize.height, "A long transcript must scroll")
+        XCTAssertLessThanOrEqual(text.frame.width, scroll.contentSize.width)
+    }
+
+    @MainActor
     func testWarningOnlyViewUsesDeadlineAndRejectsActionsFromReplacedButtons() throws {
         _ = NSApplication.shared
         var captured: NSPanel?
