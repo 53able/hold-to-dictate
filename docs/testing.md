@@ -22,25 +22,6 @@ jq -s '[.[].releaseToOutputMs] | sort | {p50: .[length*0.5|floor], p95: .[length
   ~/Library/Logs/VoiceInput/metrics.jsonl
 ```
 
-## 議事録の初回入力を計測する
-
-Apple SpeechAnalyzer と端末内 AI が使える環境で、同じモノラル 16 kHz の日本語音声を実時間で再生する。入力先はテスト内の模擬エディタで、ほかのアプリやクリップボードには書き込まない。
-
-```sh
-HTD_MEETING_AUDIO=/path/to/sample.wav HTD_MEETING_ENGINE=apple HTD_MEETING_EDITOR=1 \
-  swift test --filter MeetingReplayTests/testRealtimeReplay
-```
-
-`meeting first draft` は最初の下書き、最初の `meeting editor insert` は入力処理を呼び出すまでの録音開始からの経過時間。実アプリの描画や貼り付けの所要時間は含まない。テストでは停止後に、模擬エディタが受け取った全文とアプリ内の確定文が一致することも確認する。`meeting layout` は本文の改行の数、空行の数、文末の句読点を2つ以上含む認識結果の数（無音モードでも数える）、最長行の文字数、分割できる文を2つ以上含む行の数、3文字以下の行の数。文間に間を置かない音声を使うと、認識結果の中の分割を確認できる。例: 句点を抜いた原稿を `say -v Kyoko -r 260 -o sample.wav --data-format=LEI16@16000 -f script.txt` で合成する。通常の音声入力用の `releaseToOutputMs` はこの計測には使わない。
-
-`meeting stable to first insert` は最初の認識確定から初回入力まで、`meeting stop to last insert` は停止から最後の入力までの時間。比較には同じ音声と認識エンジンを使う。
-
-認識結果を固定して端末内 AI の改行・空行・短い発話の統合を検証する場合は、次のテストを使う。
-
-```sh
-HTD_JAPANESE_LAYOUT_EVAL=1 swift test --filter JapaneseMinutesEvaluationTests/testContextualLayoutOnDevice
-```
-
 ## 手動受け入れテスト
 
 事前に 3 権限を許可し、モデル読み込みの完了を確認する。ログは `metrics.jsonl` を使う。

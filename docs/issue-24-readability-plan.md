@@ -13,7 +13,7 @@
 
 - [先行送信](../Sources/DictationCore/Application/MinutesConfirmation.swift#L345)した本文は後から修正できない。**読みやすさを優先する。** 文末が曖昧な場合は多少の入力遅延を許容し、AI判定をできる限り反映してから送信する。既存の無音3秒での確定と判定期限4秒は別の処理で、追加の待ち時間は再生計測で決める。
 - 実音声で現行の2秒基準と比較する。同じ話題で3秒考えても空行を入れず、間を置かずに別の話題へ移ったら空行を入れる。
-- [再生計測](../Tests/VoiceInputCoreTests/MeetingReplayTests.swift#L571)の「3文字以下」は観測用の指標。短い行の数に加え、独立した返答を誤ってまとめていないか確認する。
+- 再生計測の「3文字以下」は観測用の指標。短い行の数に加え、独立した返答を誤ってまとめていないか確認する。
 
 [既存のAI判定](../Sources/VoiceInputCore/Adapters/MinutesJudge.swift#L229)は直前の確定文と比較して話題の変化を返す。この情報を使い、短い発話では同じ行に続けるかも判定する案を検討する。
 
@@ -25,11 +25,11 @@
 
 ## 実装順序
 
-1. **現行版の基準値を取る。** 日本語の音声を使い、文の途中の間、話題の転換、短い相づちと独立した返答を含むケースを、発話ごとの期待する改行とともに用意する。同じ音声を変更前後に再生し、最初の下書きと最初の入力、認識結果の確定から入力まで、停止から最後の入力までを比較する。判定と再試行の所要時間を見て、合計待ち時間の上限を決めて記録する。[再生手順](testing.md#議事録の初回入力を計測する)
+1. **現行版の基準値を取る。** 日本語の音声を使い、文の途中の間、話題の転換、短い相づちと独立した返答を含むケースを、発話ごとの期待する改行とともに用意する。同じ音声を変更前後に再生し、最初の下書きと最初の入力、認識結果の確定から入力まで、停止から最後の入力までを比較する。判定と再試行の所要時間を見て、合計待ち時間の上限を決めて記録する。
 2. **AI判定に必要な区切りを表現する。** 既存の「続きを待つ」「確定する範囲」に加え、区切りに「同じ行」「改行」「空行」を持たせる。直前の確定文と後続の認識結果を文脈に使い、判定は確定済みのテキストの範囲と区切りだけを返す。句読点による即時確定が、話題の変化や短い発話の判定を飛ばす経路を見直す。認識結果内の既存の句読点も候補にし、短い文と後続の文が1件に入るケースを確認する。文字列をAIに書き直させず、範囲や区切りが不正な応答は採用しない。[MinutesJudge.swift](../Sources/VoiceInputCore/Adapters/MinutesJudge.swift) · [MinutesConfirmation.swift](../Sources/DictationCore/Application/MinutesConfirmation.swift)
 3. **未送信の区切りを保留する。** 入力先に送る前に判定を適用し、判定に必要な後続が来るまでは下書きとして表示する。明確な文末でも、次の発話に空行を付けるかが未決なら、その区切りを後から選べる状態にしておく。判定済みの部分は既存の送信キューに順に渡し、認識の訂正やモード変更で古くなった応答は破棄する。同じ本文を2回送らず、無音モードは既存設定で動作する。[MinutesCoordinator.swift](../Sources/VoiceInputCore/UI/MinutesCoordinator.swift) · [MinutesConfirmation.swift](../Sources/DictationCore/Application/MinutesConfirmation.swift)
 4. **再試行と最終確定をつなぐ。** 一時的な失敗では残り時間内に1回再試行する。AIが利用できない場合、先の推論がキャンセルに応じない場合、合計期限に達した場合は、既存ルールに切り替えて安定した結果を送る。期限後の応答は破棄する。通常停止では残りの確定結果を処理し、送信先が失われた場合や画面ロック時は既存の回収経路を使う。録音や認識自体をAIの待ち時間で止めない。[MinutesCoordinator.swift](../Sources/VoiceInputCore/UI/MinutesCoordinator.swift)
-5. **自動テストと実機確認を行う。** 判定結果を固定できるテストで本文の配置と送信順を確認し、その後に実際のモデルで再生とマイク入力を検証する。結果と再現手順を記録する。[MinutesJudgeTests.swift](../Tests/VoiceInputCoreTests/MinutesJudgeTests.swift) · [MinutesConfirmationTests.swift](../Tests/VoiceInputCoreTests/MinutesConfirmationTests.swift) · [MinutesCoordinatorTests.swift](../Tests/VoiceInputCoreTests/MinutesCoordinatorTests.swift) · [MeetingReplayTests.swift](../Tests/VoiceInputCoreTests/MeetingReplayTests.swift)
+5. **自動テストと実機確認を行う。** 判定結果を固定できるテストで本文の配置と送信順を確認し、その後に実際のモデルで再生とマイク入力を検証する。結果と再現手順を記録する。
 
 ## 検証基準
 
