@@ -936,6 +936,64 @@ final class MinutesCoordinatorTests: XCTestCase {
         }
     }
 
+    /// Sends three phrases with a long pause before the last, judged by the shipping rules.
+    /// Every sentence here ends clearly, so the on-device model is never asked.
+    private func editorText(_ texts: [String], correct: @escaping (String) -> String = { $0 }) async throws -> String {
+        let input = TestCapture()
+        let recognition = ControlledStreamingRecognition()
+        let judge = MinutesJudge()
+        var instant = ContinuousClock.now
+        var sent = ""
+        let editor = MinutesDestination(displayName: "Code", selection: { NSRange(location: 0, length: 0) },
+                                        confirmCaret: { _ in true }, isUserTyping: { false },
+                                        paste: { text, allowed in
+            guard allowed() else { return false }
+            sent += text
+            return true
+        })
+        let coordinator = MinutesCoordinator(
+            protection: MinutesProtection(notifications: NotificationCenter(), permitsSleepOnly: true),
+            recorder: input, judge: { try await judge.decide($0) }, now: { instant }, correct: correct)
+        try coordinator.start(destination: editor, mode: .contextual, transcriber: recognition, language: "ja")
+        input.addVoice()
+        coordinator.update()
+        for _ in 0..<4 {
+            input.addSilence()
+            coordinator.update()
+        }
+        await recognition.waitUntilReceived(80_000)
+        let ranges = [0..<8_000, 8_000..<16_000, 64_000..<80_000]
+        for (index, text) in texts.enumerated() {
+            await recognition.send(text, range: ranges[index], revision: index + 1, final: true,
+                                   through: ranges[index].upperBound)
+            await eventually {
+                instant += .seconds(1)
+                coordinator.update()
+                return coordinator.snapshot.pendingCount == index + 1 && coordinator.snapshot.undeliveredCount == 0
+            }
+            XCTAssertTrue(coordinator.snapshot.isRecording)
+        }
+        coordinator.stop()
+        await eventually { coordinator.update(); return !coordinator.snapshot.isFinishing }
+        XCTAssertEqual(coordinator.confirmedMinutes, sent)
+        return sent
+    }
+
+    func testShippingRulesSeparateSentencesAndParagraphsInTheEditor() async throws {
+        let text = try await editorText(["会議を始めます。", "資料を共有します。", "次の議題です。"])
+        XCTAssertEqual(text, "会議を始めます。\n資料を共有します。\n\n次の議題です。")
+    }
+
+    func testDictionaryCorrectsEditorAndAppTextButNeverBlanksAPhrase() async throws {
+        let entries = [DictionaryEntry(wrong: "スカイタイム", right: "スカイダイブ"),
+                       DictionaryEntry(wrong: "えっとです。", right: " ")]
+        let texts = ["スカイタイムを始めます。", "えっとです。", "次はスカイタイムです。"]
+        let corrected = try await editorText(texts) { CorrectionRules.apply($0, entries: entries) }
+        XCTAssertEqual(corrected, "スカイダイブを始めます。\nえっとです。\n\n次はスカイダイブです。")
+        let unchanged = try await editorText(texts) { CorrectionRules.apply($0, entries: []) }
+        XCTAssertEqual(unchanged, "スカイタイムを始めます。\nえっとです。\n\n次はスカイタイムです。")
+    }
+
     func testLockAfterStopKeepsLateFinalSpeechOutOfTheEditor() async throws {
         let input = TestCapture()
         let lock = TestLockProvider()
