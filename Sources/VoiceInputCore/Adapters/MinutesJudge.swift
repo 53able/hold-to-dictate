@@ -123,15 +123,18 @@ public struct MinutesJudge: Sendable {
     static func clearlyEndedCount(_ pieces: [String], stableCount: Int) -> Int? {
         pieces.indices.prefix(stableCount).last { index in
             let text = pieces[index].trimmingCharacters(in: .whitespacesAndNewlines)
+            let stem = text.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+            // Recognition may add punctuation even to a filler such as 「まずですね」.
+            guard !stem.hasSuffix("ですね") else { return false }
             // Plain forms such as 「話した」 may modify the next noun, so they need punctuation.
-            // 「ですね」 is also a filler, as in 「まずですね」.
             let polite = "(です(か|よ|よね)?|(ます|でした|ました|ません|ください|ましょう|でしょう)(か|よ|ね|よね)?)[。？！?!]?$"
             guard text.range(of: polite, options: .regularExpression) != nil
                     || (text.last.map("。？！?!".contains) == true && hasTerminalEnding(text)) else { return false }
             guard index + 1 < pieces.count else { return true }
             let next = pieces[index + 1].trimmingCharacters(in: .whitespacesAndNewlines)
             // A quotation or conjunction can still attach to the sentence.
-            return !["と", "って", "か", "けど", "けれど", "が、", "ので"].contains(where: next.hasPrefix)
+            if stem.hasSuffix("か") && next.hasPrefix("どうか") { return false }
+            return !["と", "って", "か", "けど", "けれど", "が", "ので"].contains(where: next.hasPrefix)
         }.map { $0 + 1 }
     }
 
