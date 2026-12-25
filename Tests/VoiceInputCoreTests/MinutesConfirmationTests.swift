@@ -349,7 +349,7 @@ final class MinutesConfirmationTests: XCTestCase {
         XCTAssertEqual(output, [piece.text])
     }
 
-    func testInsertedLineBreaksDoNotExceedTheSessionAtTheDraftByteLimit() {
+    func testTextAtTheDraftByteLimitIsStillSentAfterSplitting() {
         let text = "始めます。続けます。"
         let piece = Confirmation.Piece(audioRange: 0..<16_000, text: text)
         var confirmation = Confirmation(mode: .contextual, draftByteLimit: text.utf8.count)

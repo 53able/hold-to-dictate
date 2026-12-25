@@ -15,6 +15,9 @@ final class SentenceEndingTests: XCTestCase {
             ("行きます。と伝えてください。", ["行きます。と伝えてください。"]),
             ("Yahoo!ニュースを見ました。", ["Yahoo!ニュースを見ました。"]),
             ("3.5です。", ["3.5です。"]),
+            // A line must not start with a closing bracket or a comma.
+            ("【重要です。】次です。", ["【重要です。】次です。"]),
+            ("始めます。、続けます。", ["始めます。、続けます。"]),
             ("日程については", ["日程については"]),
             ("  ", [])
         ]

@@ -203,7 +203,9 @@ public final class MinutesCoordinator {
         }
 
         func enqueue(_ text: String, range: Range<Int>) -> Bool {
-            let corrected = correct(text)
+            // A replacement can blank one sentence of a split result. Drop its line.
+            let corrected = correct(text).replacingOccurrences(
+                of: "\n[ \t　]+(?=\n)", with: "", options: .regularExpression)
             // The session rejects blank text, which would stop the recording.
             let isBlank = corrected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             guard case .queued = session.confirm(isBlank ? text : corrected, audioRange: range) else { return false }

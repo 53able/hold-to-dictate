@@ -1003,6 +1003,13 @@ final class MinutesCoordinatorTests: XCTestCase {
         XCTAssertEqual(text, "スカイダイブを始めます。\n予定はスカイダイブです。\n次の議題です。\n\n以上です。")
     }
 
+    func testDictionaryBlankingOneSentenceLeavesNoEmptyLine() async throws {
+        let entries = [DictionaryEntry(wrong: "えっとです。", right: " ")]
+        let texts = ["始めます。えっとです。次に進みます。", "次の議題です。", "以上です。"]
+        let text = try await editorText(texts) { CorrectionRules.apply($0, entries: entries) }
+        XCTAssertEqual(text, "始めます。\n次に進みます。\n次の議題です。\n\n以上です。")
+    }
+
     func testLockAfterStopKeepsLateFinalSpeechOutOfTheEditor() async throws {
         let input = TestCapture()
         let lock = TestLockProvider()

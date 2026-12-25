@@ -27,8 +27,8 @@ package enum SentenceEnding {
         var start = text.startIndex
         for index in text.indices where "。？！?!".contains(text[index]) {
             let end = text.index(after: index)
-            // A closing mark or more punctuation still belongs to this sentence.
-            guard end < text.endIndex, !"。？！?!」』）)”\"".contains(text[end]) else { continue }
+            // A closing mark or more punctuation must not start the next line.
+            guard end < text.endIndex, !"。、？！?!…」』）)】］〉》｣”\"".contains(text[end]) else { continue }
             let sentence = text[start..<end].trimmingCharacters(in: .whitespacesAndNewlines)
             let rest = text[end...].trimmingCharacters(in: .whitespacesAndNewlines)
             guard !rest.isEmpty, isClear(sentence, before: rest) else { continue }
