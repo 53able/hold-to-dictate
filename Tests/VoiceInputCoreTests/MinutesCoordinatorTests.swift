@@ -100,6 +100,190 @@ final class MinutesCoordinatorTests: XCTestCase {
         await eventually { !coordinator.snapshot.isFinishing }
     }
 
+    func testContextualWaitIsWrittenOnceAfterSustainedSilence() async throws {
+        struct ModelError: Error {}
+        for modelFails in [false, true] {
+            let input = TestCapture()
+            let recognition = ControlledStreamingRecognition()
+            let activity = TestVoiceActivity()
+            let start = ContinuousClock.now
+            var instant = start
+            let coordinator = MinutesCoordinator(
+                protection: MinutesProtection(notifications: NotificationCenter(), permitsSleepOnly: true),
+                recorder: input, judge: { _ in
+                    if modelFails { throw ModelError() }
+                    return .wait
+                }, now: { instant }, activityFactory: activity.make
+            )
+            try coordinator.start(mode: .contextual, transcriber: recognition, language: "ja")
+            // Room noise above the energy gate, so only the classifier can call it quiet.
+            func tick(_ index: Int, _ state: MinutesVoiceActivityUpdate.State) {
+                instant = start + .milliseconds(100 * index)
+                input.addSamples([Float](repeating: 0.004, count: 1_600))
+                coordinator.update()
+                activity.send(state, range: (index * 1_600)..<((index + 1) * 1_600))
+                coordinator.update()
+            }
+            for index in 0..<10 { tick(index, .speech) }
+            await recognition.waitUntilReceived(16_000)
+            await recognition.send("エアロビクスをやってる", range: 0..<8_000, revision: 1, final: true, through: 8_000)
+            await recognition.send("みんなで", range: 8_000..<16_000, revision: 2)
+            for index in 10..<45 { tick(index, .nonSpeech) }
+            XCTAssertNil(coordinator.confirmedMinutes, "Provisional text is still being recognized")
+
+            await recognition.send("みんなで", range: 8_000..<16_000, revision: 3, final: true, through: 16_000)
+            await eventually { coordinator.update(); return coordinator.confirmedMinutes != nil }
+            XCTAssertEqual(coordinator.confirmedMinutes, "エアロビクスをやってるみんなで")
+            XCTAssertNil(coordinator.snapshot.draft)
+            XCTAssertFalse(coordinator.snapshot.judgmentFailed)
+
+            // A new phrase waits for its own silence and starts a new line.
+            for index in 45..<50 { tick(index, .speech) }
+            await recognition.send("それで", range: 72_000..<80_000, revision: 4, final: true, through: 80_000)
+            for index in 50..<78 { tick(index, .nonSpeech) }
+            XCTAssertEqual(coordinator.snapshot.pendingCount, 1)
+            for index in 78..<81 { tick(index, .nonSpeech) }
+            await eventually { coordinator.update(); return coordinator.snapshot.pendingCount == 2 }
+            XCTAssertEqual(coordinator.confirmedMinutes, "エアロビクスをやってるみんなで\nそれで")
+            XCTAssertTrue(coordinator.snapshot.isRecording)
+            coordinator.stop()
+            await eventually { coordinator.update(); return !coordinator.snapshot.isFinishing }
+        }
+    }
+
+    func testContextualSilenceWithoutDetectorStartsAtLatestRecognition() async throws {
+        let input = TestCapture()
+        let recognition = ControlledStreamingRecognition()
+        let start = ContinuousClock.now
+        var instant = start
+        let coordinator = MinutesCoordinator(
+            protection: MinutesProtection(notifications: NotificationCenter(), permitsSleepOnly: true),
+            recorder: input, judge: { _ in .wait }, now: { instant }
+        )
+        try coordinator.start(mode: .contextual, transcriber: recognition, language: "ja")
+        input.addVoice()
+        coordinator.update()
+        await recognition.waitUntilReceived(16_000)
+        instant = start + .seconds(10)
+        await recognition.send("日程は", range: 0..<16_000, revision: 1, final: true, through: 16_000)
+        instant = start + .milliseconds(12_900)
+        for _ in 0..<5 {
+            coordinator.update()
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertNil(coordinator.confirmedMinutes)
+        instant = start + .seconds(13)
+        await eventually { coordinator.update(); return coordinator.confirmedMinutes == "日程は" }
+        coordinator.stop()
+        await eventually { coordinator.update(); return !coordinator.snapshot.isFinishing }
+    }
+
+    func testContextualBatchWithoutDetectorWaitsWhileSpeechContinues() async throws {
+        let input = TestCapture()
+        let start = ContinuousClock.now
+        var instant = start
+        var confirmedBySilence: [Range<Int>] = []
+        let coordinator = MinutesCoordinator(
+            protection: MinutesProtection(notifications: NotificationCenter(), permitsSleepOnly: true),
+            recorder: input, judge: { _ in .wait }, now: { instant }
+        )
+        coordinator.onReplayEvent = {
+            if case let .confirmed(nil, range, _) = $0 { confirmedBySilence.append(range) }
+        }
+        try coordinator.start(mode: .contextual, transcriber: ImmediateRecognition(), language: "ja")
+        input.addVoice()
+        input.addSilence()
+        for _ in 0..<2 { coordinator.update() }
+        await eventually { coordinator.update(); return coordinator.snapshot.draft == "日程については" }
+
+        // Unbroken speech stays in the assembler, so no new text arrives for five seconds.
+        for tick in 1...50 {
+            instant = start + .milliseconds(100 * tick)
+            input.addSamples([Float](repeating: 0.05, count: 1_600))
+            coordinator.update()
+            await Task.yield()
+        }
+        XCTAssertNil(coordinator.confirmedMinutes)
+
+        for tick in 51...100 {
+            instant = start + .milliseconds(100 * tick)
+            input.addSamples([Float](repeating: 0, count: 1_600))
+            coordinator.update()
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        await eventually { coordinator.update(); return coordinator.confirmedMinutes != nil }
+        XCTAssertEqual(coordinator.confirmedMinutes, "日程については日程については")
+        XCTAssertEqual(confirmedBySilence.count, 1)
+        coordinator.stop()
+        await eventually { coordinator.update(); return !coordinator.snapshot.isFinishing }
+    }
+
+    func testContextualStreamWithoutDetectorDoesNotMistakeStalledRecognitionForSilence() async throws {
+        let input = TestCapture()
+        let recognition = ControlledStreamingRecognition()
+        let activity = TestVoiceActivity()
+        let start = ContinuousClock.now
+        var instant = start
+        let coordinator = MinutesCoordinator(
+            protection: MinutesProtection(notifications: NotificationCenter(), permitsSleepOnly: true),
+            recorder: input, judge: { _ in .wait }, now: { instant }, activityFactory: activity.make
+        )
+        try coordinator.start(mode: .contextual, transcriber: recognition, language: "ja")
+        func tick(_ index: Int, _ state: MinutesVoiceActivityUpdate.State, level: Float) {
+            instant = start + .milliseconds(100 * index)
+            input.addSamples([Float](repeating: level, count: 1_600))
+            coordinator.update()
+            activity.send(state, range: (index * 1_600)..<((index + 1) * 1_600))
+            coordinator.update()
+        }
+        for index in 0..<10 { tick(index, .speech, level: 0.05) }
+        await recognition.waitUntilReceived(16_000)
+        await recognition.send("日程は", range: 0..<16_000, revision: 1, final: true, through: 16_000)
+        // The classifier is unsure and the recognizer reports nothing, but someone is talking.
+        for index in 10..<50 {
+            tick(index, .unknown, level: 0.05)
+            await Task.yield()
+        }
+        tick(50, .nonSpeech, level: 0.004)
+        try await Task.sleep(for: .milliseconds(5))
+        coordinator.update()
+        XCTAssertNil(coordinator.confirmedMinutes)
+        for index in 51..<81 { tick(index, .nonSpeech, level: 0.004) }
+        await eventually { coordinator.update(); return coordinator.confirmedMinutes == "日程は" }
+        coordinator.stop()
+        await eventually { coordinator.update(); return !coordinator.snapshot.isFinishing }
+    }
+
+    func testContextualSilenceIsNotPostponedForeverByOtherSounds() async throws {
+        let input = TestCapture()
+        let recognition = ControlledStreamingRecognition()
+        let start = ContinuousClock.now
+        var instant = start
+        let coordinator = MinutesCoordinator(
+            protection: MinutesProtection(notifications: NotificationCenter(), permitsSleepOnly: true),
+            recorder: input, judge: { _ in .wait }, now: { instant }
+        )
+        try coordinator.start(mode: .contextual, transcriber: recognition, language: "ja")
+        input.addVoice()
+        coordinator.update()
+        await recognition.waitUntilReceived(16_000)
+        await recognition.send("日程は", range: 0..<16_000, revision: 1, final: true, through: 16_000)
+        // A loud sound every second that the recognizer never turns into text.
+        for second in 1...20 {
+            instant = start + .seconds(second)
+            input.addSamples([Float](repeating: 0.05, count: 16_000))
+            coordinator.update()
+            let end = (second + 1) * 16_000
+            await recognition.waitUntilReceived(end)
+            await recognition.progress(through: end, revision: second + 1)
+            if second == 14 { XCTAssertNil(coordinator.confirmedMinutes) }
+        }
+        XCTAssertEqual(coordinator.confirmedMinutes, "日程は")
+        XCTAssertTrue(coordinator.snapshot.isRecording)
+        coordinator.stop()
+        await eventually { coordinator.update(); return !coordinator.snapshot.isFinishing }
+    }
+
     func testLockProtectsInFlightAndUndrainedAudioAndIgnoresLateRecognition() async throws {
         let input = TestCapture()
         let lock = TestLockProvider()

@@ -193,10 +193,12 @@ final class MeetingReplayTests: XCTestCase {
                     longestStableWait = max(longestStableWait, eligibleMs)
                     stableHead = nil
                 }
-                if let request = requests[id] {
+                if let request = id.map({ requests[$0] }) ?? nil {
                     print("meeting quality30 confirmed", request.sequence, "range", range,
                           "recordingMs", recordingStart.map { Self.ms($0, at) } ?? -1,
                           "eligibleMs", eligibleMs ?? -1)
+                } else if id == nil {
+                    print("meeting quality30 confirmed by silence", "range", range, "eligibleMs", eligibleMs ?? -1)
                 }
             case let .recognitionEnded(end):
                 recognitionEnds.append(end)

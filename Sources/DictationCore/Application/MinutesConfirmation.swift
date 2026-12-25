@@ -331,6 +331,18 @@ public struct MinutesConfirmation: Sendable {
         return queued
     }
 
+    /// Sustained silence ends an utterance that the contextual judgment left
+    /// waiting. Returns nil when there is nothing to confirm, or whether the
+    /// caller accepted the text.
+    public mutating func confirmAfterSilence(enqueue: (String, Range<Int>) -> Bool) -> Bool? {
+        guard mode == .contextual, inference == nil, stableCount > 0 else { return nil }
+        guard queuePrefix(stableCount, leadingBreak: .line, enqueue: enqueue) else { return false }
+        lastJudgedRevision = nil
+        replayCandidateDiagnostics?.requestUnchanged = false
+        replayCandidateDiagnostics?.waitUnchanged = false
+        return true
+    }
+
     private mutating func queuePrefix(
         _ count: Int, leadingBreak: Break?, enqueue: (String, Range<Int>) -> Bool
     ) -> Bool {
