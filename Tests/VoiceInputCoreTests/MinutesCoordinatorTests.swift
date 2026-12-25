@@ -938,10 +938,11 @@ final class MinutesCoordinatorTests: XCTestCase {
 
     /// Sends three phrases with a long pause before the last, judged by the shipping rules.
     /// Every sentence here ends clearly, so the on-device model is never asked.
-    private func editorText(_ texts: [String], correct: @escaping (String) -> String = { $0 }) async throws -> String {
+    private func editorText(_ texts: [String], correct: @escaping (String) -> String = { $0 },
+                            judge: MinutesCoordinator.Judge? = nil) async throws -> String {
         let input = TestCapture()
         let recognition = ControlledStreamingRecognition()
-        let judge = MinutesJudge()
+        let shipping = MinutesJudge()
         var instant = ContinuousClock.now
         var sent = ""
         let editor = MinutesDestination(displayName: "Code", selection: { NSRange(location: 0, length: 0) },
@@ -953,7 +954,7 @@ final class MinutesCoordinatorTests: XCTestCase {
         })
         let coordinator = MinutesCoordinator(
             protection: MinutesProtection(notifications: NotificationCenter(), permitsSleepOnly: true),
-            recorder: input, judge: { try await judge.decide($0) }, now: { instant }, correct: correct)
+            recorder: input, judge: judge ?? { try await shipping.decide($0) }, now: { instant }, correct: correct)
         try coordinator.start(destination: editor, mode: .contextual, transcriber: recognition, language: "ja")
         input.addVoice()
         coordinator.update()
@@ -1016,6 +1017,14 @@ final class MinutesCoordinatorTests: XCTestCase {
             let text = try await editorText(texts) { CorrectionRules.apply($0, entries: entries) }
             XCTAssertEqual(text, expected)
         }
+    }
+
+    func testDictionaryBlankingTheFirstSentenceKeepsTheWordsApart() async throws {
+        let entries = [DictionaryEntry(wrong: "OKです。", right: " ")]
+        let text = try await editorText(["we use the API", "OKです。PDFを共有します。", "以上です。"],
+                                        correct: { CorrectionRules.apply($0, entries: entries) },
+                                        judge: { _ in .wait })
+        XCTAssertEqual(text, "we use the API PDFを共有します。\n\n以上です。")
     }
 
     func testLockAfterStopKeepsLateFinalSpeechOutOfTheEditor() async throws {
