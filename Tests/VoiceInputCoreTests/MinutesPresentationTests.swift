@@ -87,13 +87,18 @@ final class MinutesPresentationTests: XCTestCase {
         let overlay = MinutesOverlay(showPanel: { captured = $0 })
         defer { overlay.hide() }
         overlay.render(status: "録音中", draft: drafts[0], activityNote: nil, warning: nil, showPreview: true)
-        func labels(in view: NSView) -> [String] {
-            ((view as? NSTextField).map { [$0.stringValue] } ?? []) + view.subviews.flatMap(labels)
+        func labels(in view: NSView) -> [NSTextField] {
+            ((view as? NSTextField).map { [$0] } ?? []) + view.subviews.flatMap(labels)
         }
-        let shown = labels(in: try XCTUnwrap(captured?.contentView))
-        XCTAssertTrue(shown.contains { $0.hasPrefix("…") && $0.hasSuffix("40番目の発話です") }, "\(shown)")
+        let content = try XCTUnwrap(captured?.contentView)
+        let shown = try XCTUnwrap(labels(in: content).first { $0.stringValue.hasPrefix("…") })
+        XCTAssertTrue(shown.stringValue.hasSuffix("40番目の発話です"))
+        // The label of the overlay itself is three lines high, so the end is on screen.
+        let line = NSTextField(wrappingLabelWithString: "あ").fittingSize.height
+        XCTAssertEqual(shown.frame.height, line * 3, accuracy: 1)
         overlay.render(status: "録音中", draft: short, activityNote: nil, warning: nil, showPreview: true)
-        XCTAssertTrue(labels(in: try XCTUnwrap(captured?.contentView)).contains(short))
+        let single = try XCTUnwrap(labels(in: content).first { $0.stringValue == short })
+        XCTAssertEqual(single.frame.height, line, accuracy: 1)
     }
 
     @MainActor

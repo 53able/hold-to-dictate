@@ -146,7 +146,9 @@ final class MinutesOverlay: NSObject, NSWindowDelegate {
         status.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
         status.lineBreakMode = .byTruncatingTail
         draft.maximumNumberOfLines = Self.draftLines
-        draft.lineBreakMode = .byTruncatingTail
+        // A truncating line break mode would stop the label from wrapping at all.
+        draft.lineBreakMode = .byWordWrapping
+        draft.cell?.truncatesLastVisibleLine = true
         warningLabel.textColor = .labelColor
         buttons.orientation = .horizontal
         buttons.spacing = 8
