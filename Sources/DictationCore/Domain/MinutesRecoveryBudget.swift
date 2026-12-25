@@ -1,17 +1,19 @@
 /// Bounds original PCM retained in memory during a local minutes recording.
 /// Bounded in-flight audio remains available for recovery after stopping.
-struct MinutesRecoveryBudget {
+public struct MinutesRecoveryBudget {
     static let retainedByteLimit = 96 * 1_024 * 1_024
     static let unrecognizedSampleLimit = 120 * 16_000
 
     private(set) var retainedSampleCount = 0
     private var unrecognizedSinceAlignment = 0
 
+    public init() {}
+
     /// Gaps and finalized aligned speech are disjoint, ordered source ranges.
     /// A final result can separate two gaps in one update. Check the earlier
     /// gap before resetting the counter. Retain all gaps or leave custody with
     /// the caller so the stop path can recover the original input once.
-    mutating func admit(gaps: [Range<Int>], alignedSpeech: [Range<Int>]) -> Bool {
+    public mutating func admit(gaps: [Range<Int>], alignedSpeech: [Range<Int>]) -> Bool {
         var retained = retainedSampleCount
         var unrecognized = unrecognizedSinceAlignment
         var nextSpeech = 0

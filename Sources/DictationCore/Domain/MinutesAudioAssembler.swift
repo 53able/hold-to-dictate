@@ -1,14 +1,14 @@
-import DictationCore
-
 /// Forms whole clips for recognizers that return text without audio timestamps.
 /// Audio-drain windows are transport, so a window does not end a recognition clip.
-struct MinutesAudioAssembler {
-    enum Event {
+public struct MinutesAudioAssembler {
+    public enum Event {
         case utterance(ContinuousAudioWindow, speech: Range<Int>, masked: [Range<Int>])
         case skipped(ContinuousAudioWindow)
         case waiting
         case unresolved
     }
+
+    public init() {}
 
     // The recognition boundary is independent of the formatting thresholds.
     private static let frameSize = 480
@@ -16,7 +16,7 @@ struct MinutesAudioAssembler {
     private static let lateQuietFrames = 8
     private static let lateBoundaryStart = 15 * 16_000
     private static let minimumVoicedFrames = 3
-    static let sampleLimit = 320_000
+    public static let sampleLimit = 320_000
 
     private var samples: [Float] = []
     private var confirmedQuietRanges: [Range<Int>] = []
@@ -29,16 +29,16 @@ struct MinutesAudioAssembler {
 
     // Loosen only the acoustic split point as the 20-second limit approaches.
     // The onset, recovery and semantic confirmation gates remain independent.
-    static func boundaryThreshold(after samples: Int) -> Float {
+    public static func boundaryThreshold(after samples: Int) -> Float {
         if samples >= 12 * 16_000 { return 0.009 }
         if samples >= 6 * 16_000 { return 0.005 }
         return SpeechGate.silenceRMSThreshold
     }
 
-    var availableRoom: Int { Self.sampleLimit - samples.count }
-    var isEmpty: Bool { samples.isEmpty }
+    public var availableRoom: Int { Self.sampleLimit - samples.count }
+    public var isEmpty: Bool { samples.isEmpty }
 
-    mutating func append(_ window: ContinuousAudioWindow, confirmedQuiet: Bool = false) {
+    public mutating func append(_ window: ContinuousAudioWindow, confirmedQuiet: Bool = false) {
         precondition(window.audioRange.lowerBound == origin + samples.count)
         precondition(window.clip.samples.count <= availableRoom)
         samples.append(contentsOf: window.clip.samples)
@@ -53,7 +53,7 @@ struct MinutesAudioAssembler {
         }
     }
 
-    mutating func next(final: Bool) -> Event {
+    public mutating func next(final: Bool) -> Event {
         while scan < samples.count {
             let end = min(scan + Self.frameSize, samples.count)
             guard final || end - scan == Self.frameSize else { break }
@@ -114,7 +114,7 @@ struct MinutesAudioAssembler {
         return .utterance(window, speech: speech, masked: masked)
     }
 
-    mutating func takeUnresolved() -> ContinuousAudioWindow? {
+    public mutating func takeUnresolved() -> ContinuousAudioWindow? {
         guard !samples.isEmpty else { return nil }
         let window = makeWindow(0..<samples.count)
         discard(samples.count)

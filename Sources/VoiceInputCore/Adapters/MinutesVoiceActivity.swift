@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreMedia
+import DictationCore
 import Foundation
 import SoundAnalysis
 

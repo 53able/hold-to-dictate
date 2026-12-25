@@ -65,7 +65,7 @@ final class MeetingReplayTests: XCTestCase {
                 let latency = Self.milliseconds(since: start)
                 latencyMilliseconds.append(latency)
                 outcomes[outcome, default: 0] += 1
-                let exceededDeadline = latency >= Int(MinutesJudge.timeoutSeconds * 1_000)
+                let exceededDeadline = latency >= Int(MinutesCoordinator.judgmentTimeoutSeconds * 1_000)
                 if exceededDeadline { deadlineCount += 1 }
                 startedAt = nil
                 let lastSample = request.pieces.last?.audioRange.upperBound ?? 0
@@ -325,7 +325,7 @@ final class MeetingReplayTests: XCTestCase {
                 case .wait: predicted = 0
                 case .confirm(let count, _): predicted = count == pieces.count ? 1 : -1
                 }
-                if predicted == label && seconds < MinutesJudge.timeoutSeconds {
+                if predicted == label && seconds < MinutesCoordinator.judgmentTimeoutSeconds {
                     hits[label] += 1
                 } else {
                     print("meeting mismatch", number + 1, "expected", label, "actual", predicted)
