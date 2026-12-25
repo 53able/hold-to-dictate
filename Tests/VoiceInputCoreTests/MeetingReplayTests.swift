@@ -65,6 +65,12 @@ final class MeetingReplayTests: XCTestCase {
         private var maximumCandidateBytes = 0
         private var maximumPreviousBytes = 0
         private var maximumPieces = 0
+        private var stablePieces: [Int: String] = [:]
+
+        /// Recognition results that hold two or more sentences, which no boundary can separate.
+        var multipleSentencePieces: Int {
+            stablePieces.values.filter { $0.filter("。？！?!".contains).count >= 2 }.count
+        }
 
         func decide(_ request: MinutesConfirmation.Request) async throws -> MinutesConfirmation.Decision {
             let candidateBytes = request.pieces.reduce(0) { $0 + $1.text.utf8.count }
@@ -72,6 +78,9 @@ final class MeetingReplayTests: XCTestCase {
             maximumCandidateBytes = max(maximumCandidateBytes, candidateBytes)
             maximumPreviousBytes = max(maximumPreviousBytes, previousBytes)
             maximumPieces = max(maximumPieces, request.pieces.count)
+            for piece in request.pieces.prefix(request.stableCount) {
+                stablePieces[piece.audioRange.lowerBound] = piece.text
+            }
             let start = ContinuousClock.now
             startedAt = start
             var outcome = "unknownError"
@@ -494,6 +503,10 @@ final class MeetingReplayTests: XCTestCase {
               "judgment failures", judgmentFailures,
               "max seconds of accepted audio without confirmation",
               Double(maxSamplesWithoutConfirmation) / Double(samplesPerSecond))
+        let minutes = coordinator.confirmedMinutes ?? ""
+        print("meeting layout", "newlines", minutes.filter { $0 == "\n" }.count,
+              "blank lines", minutes.components(separatedBy: "\n\n").count - 1,
+              "pieces with multiple sentences", judgments.multipleSentencePieces)
         if mode == .contextual { judgments.report() }
         if quality30 || churn5 {
             qualityObservations?.reportAndCheck(churn: churn5)

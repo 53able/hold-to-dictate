@@ -1,0 +1,35 @@
+import Foundation
+
+/// Grammatical rules that recognize the end of a Japanese sentence without a model.
+package enum SentenceEnding {
+    /// Whether the text unambiguously ends a sentence, given the words that follow it.
+    package static func isClear(_ text: String, before next: String?) -> Bool {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stem = text.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+        // Recognition may add punctuation even to a filler such as 「まずですね」.
+        guard !stem.hasSuffix("ですね") else { return false }
+        // Plain forms such as 「話した」 may modify the next noun, so they need punctuation.
+        let polite = "(です(か|よ|よね)?|(ます|でした|ました|ません|ください|ましょう|でしょう)(か|よ|ね|よね)?)[。？！?!]?$"
+        guard text.range(of: polite, options: .regularExpression) != nil
+                || (text.last.map("。？！?!".contains) == true && hasTerminalEnding(text)) else { return false }
+        guard let next = next?.trimmingCharacters(in: .whitespacesAndNewlines) else { return true }
+        // These start a new sentence although their first letters look like a particle.
+        if ["ところで", "とりあえず", "とにかく", "かしこまり", "がんば"].contains(where: next.hasPrefix) { return true }
+        // A quotation or conjunction can still attach to the sentence.
+        if stem.hasSuffix("か") && next.hasPrefix("どうか") { return false }
+        return !["と", "って", "か", "けど", "けれど", "が", "ので"].contains(where: next.hasPrefix)
+    }
+
+    // A grammatical cue, not a decision by itself: some of these endings also modify a noun.
+    package static func hasTerminalEnding(_ text: String) -> Bool {
+        let stem = text.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+        // A filler following a connective does not complete the main clause.
+        if ["てですね", "でですね", "がですね", "をですね", "はですね", "にですね"]
+            .contains(where: stem.hasSuffix) { return false }
+        return ["です", "ます", "でした", "ました", "ません", "ませんでした", "ください",
+            "ですか", "ますか", "ましたか", "でしょうか", "ましょう", "ですよ", "ですね",
+            "だ", "だった", "った", "いた", "した", "れた", "ない", "たい", "ていい",
+            "よう", "ろう", "かな", "よね", "する", "せる", "やす", "える", "いる", "ある"]
+            .contains(where: stem.hasSuffix)
+    }
+}

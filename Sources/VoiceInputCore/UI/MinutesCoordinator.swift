@@ -114,6 +114,7 @@ public final class MinutesCoordinator {
         }
         let transcriber: any Transcriber
         let language: String?
+        private let correct: (String) -> String
         var session: MinutesSession
         var confirmation: MinutesConfirmation
         var policy: MinutesStopPolicy
@@ -188,7 +189,8 @@ public final class MinutesCoordinator {
         var replayRecognitionReported = false
 
         init(destination: (any MinutesTextDestination)?, transcriber: any Transcriber, language: String?,
-             mode: MinutesConfirmation.Mode, now: ContinuousClock.Instant) {
+             mode: MinutesConfirmation.Mode, now: ContinuousClock.Instant, correct: @escaping (String) -> String) {
+            self.correct = correct
             self.destination = destination
             nextDelivery = now
             lastSpeech = now
@@ -201,7 +203,10 @@ public final class MinutesCoordinator {
         }
 
         func enqueue(_ text: String, range: Range<Int>) -> Bool {
-            guard case .queued = session.confirm(text, audioRange: range) else { return false }
+            let corrected = correct(text)
+            // The session rejects blank text, which would stop the recording.
+            let isBlank = corrected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            guard case .queued = session.confirm(isBlank ? text : corrected, audioRange: range) else { return false }
             return true
         }
     }
@@ -374,6 +379,7 @@ public final class MinutesCoordinator {
     private let recorder: any MinutesAudioCapturing
     private let judge: Judge?
     private let judgmentPrewarming: (@MainActor (Bool) -> Void)?
+    private let correct: (String) -> String
     private let activityFactory: ActivityFactory?
     private let now: () -> ContinuousClock.Instant
     private let automaticUpdates: Bool
@@ -396,20 +402,23 @@ public final class MinutesCoordinator {
     }
 
     convenience init(protection: MinutesProtection, judge: Judge?,
-                     judgmentPrewarming: (@MainActor (Bool) -> Void)?) {
+                     judgmentPrewarming: (@MainActor (Bool) -> Void)?,
+                     correct: @escaping (String) -> String = { $0 }) {
         self.init(protection: protection, recorder: ContinuousRecorder(), judge: judge,
                   now: { ContinuousClock().now }, automaticUpdates: true,
                   activityFactory: { try SoundAnalysisMinutesVoiceActivity(onUpdate: $0, onFailure: $1) },
-                  judgmentPrewarming: judgmentPrewarming)
+                  judgmentPrewarming: judgmentPrewarming, correct: correct)
     }
 
     init(protection: MinutesProtection, recorder: any MinutesAudioCapturing, judge: Judge?,
          now: @escaping () -> ContinuousClock.Instant, automaticUpdates: Bool = false,
-         activityFactory: ActivityFactory? = nil, judgmentPrewarming: (@MainActor (Bool) -> Void)? = nil) {
+         activityFactory: ActivityFactory? = nil, judgmentPrewarming: (@MainActor (Bool) -> Void)? = nil,
+         correct: @escaping (String) -> String = { $0 }) {
         self.protection = protection
         self.recorder = recorder
         self.judge = judge
         self.judgmentPrewarming = judgmentPrewarming
+        self.correct = correct
         self.activityFactory = activityFactory
         self.now = now
         self.automaticUpdates = automaticUpdates
@@ -466,7 +475,7 @@ public final class MinutesCoordinator {
         guard recognition == nil, judgment == nil,
               run.map({ $0.finished && !hasRecovery($0) }) ?? true else { throw StartError.sessionBusy }
         let created = Run(destination: destination, transcriber: transcriber,
-                          language: language, mode: mode, now: now())
+                          language: language, mode: mode, now: now(), correct: correct)
         if observesReplayCandidateChurn { created.confirmation.observeReplayCandidates() }
         run = created
         do {

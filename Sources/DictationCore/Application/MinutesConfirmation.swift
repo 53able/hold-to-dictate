@@ -99,6 +99,9 @@ public struct MinutesConfirmation: Sendable {
         var replayInvalidation: ReplayInvalidation?
     }
 
+    /// Two seconds, the default paragraph pause of the silence mode.
+    private static let paragraphSilence = 32_000
+
     public private(set) var mode: Mode
     private var inference: Inference?
     private var lastJudgedRevision: Int?
@@ -365,17 +368,35 @@ public struct MinutesConfirmation: Sendable {
     ) -> Bool {
         guard count > publishedCount else { return true }
         let range = pieces[publishedCount].audioRange.lowerBound..<pieces[count - 1].audioRange.upperBound
-        let text = TranscriptJoiner.join(pieces[publishedCount..<count].map(\.text))
-        let separator: String
-        if publishedCount > 0 {
-            let previous = pieces[publishedCount - 1].text.trimmingCharacters(in: .whitespacesAndNewlines)
-            separator = TranscriptJoiner.separator(after: previous, before: text)
-        } else {
-            separator = confirmedThrough == nil ? "" : leadingBreak?.rawValue ?? ""
+        var text = ""
+        if publishedCount == 0, let confirmedThrough {
+            let startsParagraph = previousText.map {
+                sentenceBreak(after: $0, endingAt: confirmedThrough, before: pieces[0])
+            } == .paragraph
+            text = (startsParagraph ? .paragraph : leadingBreak)?.rawValue ?? ""
         }
-        guard enqueue(separator + text, range) else { return false }
+        for index in publishedCount..<count {
+            if index > 0 { text += separator(before: index) }
+            text += pieces[index].text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard enqueue(text, range) else { return false }
         publishedCount = count
         return true
+    }
+
+    private func separator(before index: Int) -> String {
+        let previous = pieces[index - 1]
+        if let sentenceBreak = sentenceBreak(after: previous.text, endingAt: previous.audioRange.upperBound,
+                                             before: pieces[index]) { return sentenceBreak.rawValue }
+        return TranscriptJoiner.separator(after: previous.text.trimmingCharacters(in: .whitespacesAndNewlines),
+                                          before: pieces[index].text.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    /// The break after an unambiguous sentence ending, or nil when only a judgment can tell.
+    private func sentenceBreak(after text: String, endingAt end: Int, before next: Piece) -> Break? {
+        guard mode == .contextual, SentenceEnding.isClear(text, before: next.text) else { return nil }
+        return hasQuiet(from: end, through: next.audioRange.lowerBound, minimum: Self.paragraphSilence)
+            ? .paragraph : .line
     }
 
     private mutating func queuePrefix(

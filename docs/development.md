@@ -31,7 +31,7 @@ open build/HoldToDictate.app
 
 | フォルダ | 役割 | 主な型 |
 |---|---|---|
-| `DictationCore/Domain` | 外部に依存しない純粋な値・規則 | `DictationState`、`AudioClip`、`CleanupMode`、`CleanupPolicy`、`SegmentPlanner`、`SpeechGate`、`TranscriptJoiner`、`CorrectionRules`、`DictionaryEntry`、`DictationMetric`、`HotkeyEvent`、`PermissionKind`、議事録の音声区切り・回収の規則（`MinutesAudioAssembler`、`MinutesAudioCoverage`、`MinutesStationaryAmbience`、`MinutesRecoveryBudget`） |
+| `DictationCore/Domain` | 外部に依存しない純粋な値・規則 | `DictationState`、`AudioClip`、`CleanupMode`、`CleanupPolicy`、`SegmentPlanner`、`SpeechGate`、`TranscriptJoiner`、`SentenceEnding`、`CorrectionRules`、`DictionaryEntry`、`DictationMetric`、`HotkeyEvent`、`PermissionKind`、議事録の音声区切り・回収の規則（`MinutesAudioAssembler`、`MinutesAudioCoverage`、`MinutesStationaryAmbience`、`MinutesRecoveryBudget`） |
 | `DictationCore/Application` | 認識から貼り付けまでの流れ。外部とのやり取りは `Ports.swift` のプロトコル経由 | `DictationPipeline`、`IncrementalSegmenter`、`SegmentRunner`、`CorrectionUseCase`、`DictationSettings`、`DictionaryTranscriber` / `DictionaryCleaner`、ポート（`Transcriber`、`Cleaner`、`TextInserter`、`AudioRecording`、`MetricsSink`、`MinutesTimedTranscriber` / `MinutesStreamingTranscriber`） |
 | `VoiceInputCore/Adapters` | ポートの実装と OS・外部ライブラリとの接続 | `WhisperKitTranscriber`、`LocalCleaner`、`RuleCleaner`、`Recorder`、`PasteInserter`、`SecureInputGuard`、`HotkeyMonitor`、`PermissionManager`、`Metrics`、`UserDictionary` |
 | `VoiceInputCore/UI` | メニューバーと起動処理。Adapters と Application を組み立てる | `VoiceInputApp`、`AppDelegate`、`UpdateController`、`MinutesController`、`MinutesCoordinator`、`MenuBarController`、`StatusPresenter`、`AppSettings`、`AppStatus` |
