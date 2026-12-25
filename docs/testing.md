@@ -31,7 +31,7 @@ HTD_MEETING_AUDIO=/path/to/sample.wav HTD_MEETING_ENGINE=apple HTD_MEETING_EDITO
   swift test --filter MeetingReplayTests/testRealtimeReplay
 ```
 
-`meeting first draft` は最初の下書き、最初の `meeting editor insert` は入力処理を呼び出すまでの録音開始からの経過時間。実アプリの描画や貼り付けの所要時間は含まない。テストでは停止後に、模擬エディタが受け取った全文とアプリ内の確定文が一致することも確認する。通常の音声入力用の `releaseToOutputMs` はこの計測には使わない。
+`meeting first draft` は最初の下書き、最初の `meeting editor insert` は入力処理を呼び出すまでの録音開始からの経過時間。実アプリの描画や貼り付けの所要時間は含まない。テストでは停止後に、模擬エディタが受け取った全文とアプリ内の確定文が一致することも確認する。`meeting layout` は本文の改行の数、空行の数、文末を2つ以上含む認識結果の数。通常の音声入力用の `releaseToOutputMs` はこの計測には使わない。
 
 ## 手動受け入れテスト
 
