@@ -81,7 +81,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             isDictationIdle: { [weak self] in self?.pipeline.state == .idle },
             microphoneBlocker: { [weak self] in self?.microphoneBlocker() },
             transcriber: { [unowned self] in self.transcriber },
-            correct: dictionary.apply,
+            transform: { [dictionary] in dictionary.apply(parts: $0) },
             notify: { [weak self] in self?.showNotice($0) }
         )
         minutes.refresh()

@@ -54,6 +54,10 @@ public struct MinutesConfirmation: Sendable {
         case paragraph = "\n\n"
     }
 
+    /// Rewrites the sentences of one line, such as the personal dictionary. It returns one text
+    /// per sentence. An empty text drops that sentence from the output.
+    public typealias Transform = ([String]) -> [String]
+
     public enum Decision: Sendable {
         case wait
         case confirm(pieceCount: Int, leadingBreak: Break, internalBreaks: [Break]? = nil)
@@ -112,6 +116,8 @@ public struct MinutesConfirmation: Sendable {
     package private(set) var confirmedThrough: Int?
     private var unrecognizedAudio: [Range<Int>] = []
     private var previousText: String?
+    /// The break in front of text that a transform emptied, kept for the next text.
+    private var carriedBreak: Break?
     private let draftByteLimit: Int
     package private(set) var replayCandidateDiagnostics: ReplayCandidateDiagnostics?
 
@@ -142,8 +148,13 @@ public struct MinutesConfirmation: Sendable {
         self.draftByteLimit = max(draftByteLimit, 0)
     }
 
-    public var draft: String? {
-        pieces.isEmpty ? nil : TranscriptJoiner.join(pieces.map(\.text))
+    public var draft: String? { draft { $0 } }
+
+    /// The draft as it would be sent, without the line breaks that are still undecided.
+    public func draft(_ transform: Transform) -> String? {
+        guard !pieces.isEmpty else { return nil }
+        let text = TranscriptJoiner.join(Self.transformed(pieces.map(\.text), by: transform))
+        return text.isEmpty ? nil : text
     }
 
     package var stableHead: Piece? { stableCount > 0 ? pieces.first : nil }
@@ -251,7 +262,8 @@ public struct MinutesConfirmation: Sendable {
 
     @discardableResult
     public mutating func resolve(
-        _ request: Request, decision: Decision, enqueue: (String, Range<Int>) -> Bool
+        _ request: Request, decision: Decision, transform: Transform = { $0 },
+        enqueue: (String, Range<Int>) -> Bool
     ) -> Resolution {
         guard let current = inference, current.request.id == request.id else { return .stale }
         inference = nil
@@ -270,7 +282,7 @@ public struct MinutesConfirmation: Sendable {
                 guard internalBreaks.count == unitCount - 1 else { return .stale }
             }
             guard queuePrefix(pieceCount, leadingBreak: leadingBreak, internalBreaks: internalBreaks,
-                              enqueue: enqueue) else {
+                              transform: transform, enqueue: enqueue) else {
                 return .queueRejected
             }
             // Once the context changes, any stable suffix may be evaluated.
@@ -324,7 +336,7 @@ public struct MinutesConfirmation: Sendable {
     /// In a normal end-of-stream, stable text can be drained without a pause.
     @discardableResult
     public mutating func confirmSilence(
-        through sampleOffset: Int, final: Bool,
+        through sampleOffset: Int, final: Bool, transform: Transform = { $0 },
         enqueue: (String, Range<Int>) -> Bool
     ) -> Int {
         guard case let .silence(settings) = mode else { return 0 }
@@ -347,7 +359,8 @@ public struct MinutesConfirmation: Sendable {
                 hasQuiet(from: $0, through: first.audioRange.lowerBound, minimum: settings.paragraphSamples)
                     ? Break.paragraph : .line
             }
-            guard queuePrefix(count, leadingBreak: leadingBreak, enqueue: enqueue) else { break }
+            guard queuePrefix(count, leadingBreak: leadingBreak, transform: transform, enqueue: enqueue)
+            else { break }
             queued += 1
         }
         return queued
@@ -355,10 +368,13 @@ public struct MinutesConfirmation: Sendable {
 
     /// Drain stable speech using punctuation and pause rules when no model
     /// decision can be applied. Invalidate any in-flight request first.
-    package mutating func confirmByRules(usePauseRules: Bool = true, enqueue: (String, Range<Int>) -> Bool) -> Bool? {
+    package mutating func confirmByRules(
+        usePauseRules: Bool = true, transform: Transform = { $0 }, enqueue: (String, Range<Int>) -> Bool
+    ) -> Bool? {
         guard mode == .contextual, stableCount > 0 else { return nil }
         inference = nil
-        guard queuePrefix(stableCount, leadingBreak: .line, usePauseRules: usePauseRules, enqueue: enqueue)
+        guard queuePrefix(stableCount, leadingBreak: .line, usePauseRules: usePauseRules,
+                          transform: transform, enqueue: enqueue)
         else { return false }
         lastJudgedRevision = nil
         replayCandidateDiagnostics?.requestUnchanged = false
@@ -366,42 +382,73 @@ public struct MinutesConfirmation: Sendable {
         return true
     }
 
+    /// A transform that returns another count of texts cannot be matched to the sentences.
+    private static func transformed(_ texts: [String], by transform: Transform) -> [String] {
+        let result = transform(texts)
+        return result.count == texts.count ? result : texts
+    }
+
+    /// A paragraph break is kept. Otherwise the break in front of a dropped sentence stays.
+    private static func merged(_ first: Break?, _ second: Break?) -> Break? {
+        first == .paragraph || second == .paragraph ? .paragraph : first ?? second
+    }
+
+    /// The text to send and the break left over when its last sentences were dropped.
     private func formatPrefix(
-        _ count: Int, leadingBreak: Break?, internalBreaks: [Break]?, usePauseRules: Bool
-    ) -> String {
+        _ count: Int, leadingBreak: Break?, internalBreaks: [Break]?, usePauseRules: Bool, transform: Transform
+    ) -> (text: String, carriedBreak: Break?) {
         let prefix = pieces.prefix(count)
+        // Each sentence with the break in front of it. nil: nothing was sent before it.
+        var units: [(text: String, boundary: Break?)] = []
         if let internalBreaks {
-            let units = prefix.flatMap { Self.layoutUnits(of: $0.text) }
-            var text = previousText.map { separator(leadingBreak, after: $0, before: units[0]) } ?? ""
-            text += units[0]
-            for (offset, boundary) in internalBreaks.enumerated() {
-                text += separator(boundary, after: units[offset], before: units[offset + 1])
-                text += units[offset + 1]
+            for (offset, unit) in prefix.flatMap({ Self.layoutUnits(of: $0.text) }).enumerated() {
+                units.append((unit, offset > 0 ? internalBreaks[offset - 1] : previousText.map { _ in leadingBreak } ?? nil))
             }
-            return text
+        } else {
+            for index in prefix.indices {
+                var boundary: Break?
+                if index > 0 {
+                    let previous = pieces[index - 1]
+                    boundary = sentenceBreak(after: previous.text, endingAt: previous.audioRange.upperBound,
+                                             before: pieces[index], usePauseRules: usePauseRules) ?? .sameLine
+                } else if let confirmedThrough, let previousText {
+                    let ruleBreak = usePauseRules
+                        ? sentenceBreak(after: previousText, endingAt: confirmedThrough, before: pieces[0],
+                                        usePauseRules: true)
+                        : nil
+                    boundary = ruleBreak == .paragraph ? ruleBreak : leadingBreak
+                }
+                let content = pieces[index].text
+                let sentences = mode == .contextual ? SentenceEnding.split(content)
+                    : [content.trimmingCharacters(in: .whitespacesAndNewlines)]
+                for (offset, sentence) in sentences.enumerated() {
+                    units.append((sentence, offset > 0 ? .line : boundary))
+                }
+            }
+        }
+
+        // Sentences that share a line are transformed together, so a word can continue into the next.
+        var texts: [String] = []
+        var lineStart = 0
+        for end in units.indices.dropFirst() + [units.count] where end == units.count || units[end].boundary != .sameLine {
+            texts += Self.transformed(units[lineStart..<end].map(\.text), by: transform)
+            lineStart = end
         }
 
         var text = ""
-        if let confirmedThrough, let previousText {
-            let ruleBreak = usePauseRules
-                ? sentenceBreak(after: previousText, endingAt: confirmedThrough, before: pieces[0], usePauseRules: true)
-                : nil
-            let boundary = ruleBreak == .paragraph ? ruleBreak : leadingBreak
-            text = separator(boundary, after: previousText, before: pieces[0].text)
+        var last = previousText
+        var pending = carriedBreak
+        for (unit, transformed) in zip(units, texts) {
+            pending = Self.merged(pending, unit.boundary)
+            let content = transformed.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !content.isEmpty else { continue }
+            // The spacing follows the text that is sent, not the recognized text.
+            if let last { text += separator(pending, after: last, before: content) }
+            text += content
+            last = content
+            pending = nil
         }
-        for index in prefix.indices {
-            if index > 0 {
-                let previous = pieces[index - 1]
-                let next = pieces[index]
-                let boundary = sentenceBreak(after: previous.text, endingAt: previous.audioRange.upperBound,
-                                             before: next, usePauseRules: usePauseRules)
-                text += separator(boundary ?? .sameLine, after: previous.text, before: next.text)
-            }
-            let content = pieces[index].text
-            text += mode == .contextual ? SentenceEnding.split(content).joined(separator: "\n")
-                : content.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        return text
+        return (text, pending)
     }
 
     private func separator(_ boundary: Break?, after previous: String, before next: String) -> String {
@@ -419,13 +466,17 @@ public struct MinutesConfirmation: Sendable {
 
     private mutating func queuePrefix(
         _ count: Int, leadingBreak: Break?, internalBreaks: [Break]? = nil,
-        usePauseRules: Bool = false, enqueue: (String, Range<Int>) -> Bool
+        usePauseRules: Bool = false, transform: Transform, enqueue: (String, Range<Int>) -> Bool
     ) -> Bool {
         let end = pieces[count - 1].audioRange.upperBound
-        let text = formatPrefix(count, leadingBreak: leadingBreak, internalBreaks: internalBreaks,
-                                usePauseRules: usePauseRules)
-        guard enqueue(text, pieces[0].audioRange.lowerBound..<end) else { return false }
-        previousText = String(((previousText ?? "") + text).suffix(200))
+        let layout = formatPrefix(count, leadingBreak: leadingBreak, internalBreaks: internalBreaks,
+                                  usePauseRules: usePauseRules, transform: transform)
+        // Text that a transform emptied sends nothing. Its audio still counts as confirmed.
+        if !layout.text.isEmpty {
+            guard enqueue(layout.text, pieces[0].audioRange.lowerBound..<end) else { return false }
+            previousText = String(((previousText ?? "") + layout.text).suffix(200))
+        }
+        carriedBreak = layout.carriedBreak
         pieces.removeFirst(count)
         stableCount -= count
         confirmedThrough = end

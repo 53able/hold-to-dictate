@@ -960,7 +960,7 @@ final class MinutesCoordinatorTests: XCTestCase {
     }
 
     /// Sends three phrases with a long pause before the last.
-    private func editorText(_ texts: [String], correct: @escaping (String) -> String = { $0 },
+    private func editorText(_ texts: [String], transform: @escaping MinutesConfirmation.Transform = { $0 },
                             judge: MinutesCoordinator.Judge? = nil) async throws -> String {
         let input = TestCapture()
         let recognition = ControlledStreamingRecognition()
@@ -976,7 +976,10 @@ final class MinutesCoordinatorTests: XCTestCase {
         let coordinator = MinutesCoordinator(
             protection: MinutesProtection(notifications: NotificationCenter(), permitsSleepOnly: true),
             recorder: input, judge: judge ?? { _ in throw MinutesJudge.Failure.unavailable },
-            now: { instant }, correct: correct)
+            now: { instant }, transform: transform)
+        // Text that the transform empties is confirmed without being queued.
+        var confirmations = 0
+        coordinator.onReplayEvent = { if case .confirmed = $0 { confirmations += 1 } }
         try coordinator.start(destination: editor, mode: .contextual, transcriber: recognition, language: "ja")
         input.addVoice()
         coordinator.update()
@@ -992,7 +995,7 @@ final class MinutesCoordinatorTests: XCTestCase {
             await eventually {
                 instant += .seconds(1)
                 coordinator.update()
-                return coordinator.snapshot.pendingCount == index + 1 && coordinator.snapshot.undeliveredCount == 0
+                return confirmations == index + 1 && coordinator.snapshot.undeliveredCount == 0
             }
             XCTAssertTrue(coordinator.snapshot.isRecording)
         }
@@ -1025,13 +1028,14 @@ final class MinutesCoordinatorTests: XCTestCase {
         XCTAssertEqual(text, "あ。金曜日を予定しています。\nはい。")
     }
 
-    func testDictionaryCorrectsEditorAndAppTextButNeverBlanksAPhrase() async throws {
+    func testDictionaryCorrectsEditorAndAppTextAndDropsAPhraseItBlanks() async throws {
         let entries = [DictionaryEntry(wrong: "スカイタイム", right: "スカイダイブ"),
                        DictionaryEntry(wrong: "えっとです。", right: " ")]
         let texts = ["スカイタイムを始めます。", "えっとです。", "次はスカイタイムです。"]
-        let corrected = try await editorText(texts) { CorrectionRules.apply($0, entries: entries) }
-        XCTAssertEqual(corrected, "スカイダイブを始めます。\nえっとです。\n\n次はスカイダイブです。")
-        let unchanged = try await editorText(texts) { CorrectionRules.apply($0, entries: []) }
+        let corrected = try await editorText(texts) { CorrectionRules.apply(parts: $0, entries: entries) }
+        // The blanked phrase is not sent, the recording goes on, and the pause after it still splits the topic.
+        XCTAssertEqual(corrected, "スカイダイブを始めます。\n\n次はスカイダイブです。")
+        let unchanged = try await editorText(texts) { CorrectionRules.apply(parts: $0, entries: []) }
         XCTAssertEqual(unchanged, "スカイタイムを始めます。\nえっとです。\n\n次はスカイタイムです。")
     }
 
@@ -1040,7 +1044,7 @@ final class MinutesCoordinatorTests: XCTestCase {
         let entries = [DictionaryEntry(wrong: "スカイタイム", right: "スカイダイブ"),
                        DictionaryEntry(wrong: "ます。予定", right: "ます。本日の予定")]
         let texts = ["スカイタイムを始めます。予定はスカイタイムです。", "次の議題です。", "以上です。"]
-        let text = try await editorText(texts) { CorrectionRules.apply($0, entries: entries) }
+        let text = try await editorText(texts) { CorrectionRules.apply(parts: $0, entries: entries) }
         XCTAssertEqual(text, "スカイダイブを始めます。\n予定はスカイダイブです。\n次の議題です。\n\n以上です。")
     }
 
@@ -1056,7 +1060,7 @@ final class MinutesCoordinatorTests: XCTestCase {
                      (["えっとです。えっとです。次に進みます。", "次の議題です。", "以上です。"],
                       "次に進みます。\n次の議題です。\n\n以上です。")]
         for (texts, expected) in cases {
-            let text = try await editorText(texts) { CorrectionRules.apply($0, entries: entries) }
+            let text = try await editorText(texts) { CorrectionRules.apply(parts: $0, entries: entries) }
             XCTAssertEqual(text, expected)
         }
     }
@@ -1064,13 +1068,32 @@ final class MinutesCoordinatorTests: XCTestCase {
     func testDictionaryBlankingTheFirstSentenceKeepsTheWordsApart() async throws {
         let entries = [DictionaryEntry(wrong: "OKです。", right: " ")]
         let text = try await editorText(["we use the API", "OKです。PDFを共有します。", "以上です。"],
-                                        correct: { CorrectionRules.apply($0, entries: entries) },
+                                        transform: { CorrectionRules.apply(parts: $0, entries: entries) },
                                         judge: { request in
                                             .confirm(pieceCount: request.stableCount,
                                                      leadingBreak: request.previousText == nil ? .line :
                                                          (request.pieces[0].text == "以上です。" ? .paragraph : .sameLine))
                                         })
         XCTAssertEqual(text, "we use the API PDFを共有します。\n\n以上です。")
+    }
+
+    func testDraftShowsTheTextAfterTheDictionary() async throws {
+        let input = TestCapture()
+        let recognition = ControlledStreamingRecognition()
+        let entries = [DictionaryEntry(wrong: "スカイタイム", right: "スカイダイブ")]
+        let coordinator = MinutesCoordinator(
+            protection: MinutesProtection(notifications: NotificationCenter(), permitsSleepOnly: true),
+            recorder: input, judge: { _ in .wait }, now: { ContinuousClock().now },
+            transform: { CorrectionRules.apply(parts: $0, entries: entries) })
+        try coordinator.start(mode: .contextual, transcriber: recognition, language: "ja")
+        input.addVoice()
+        coordinator.update()
+        input.addVoice()
+        coordinator.update()
+        await recognition.waitUntilReceived(32_000)
+        await recognition.send("スカイタイムの", range: 0..<18_000, revision: 1)
+        XCTAssertEqual(coordinator.snapshot.draft, "スカイダイブの")
+        coordinator.stop()
     }
 
     func testLockAfterStopKeepsLateFinalSpeechOutOfTheEditor() async throws {

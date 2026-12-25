@@ -76,4 +76,9 @@ public final class UserDictionary: @unchecked Sendable {
     public func apply(_ text: String) -> String {
         CorrectionRules.apply(text, entries: entries)
     }
+
+    /// Applies the entries across parts that share a line (see `CorrectionRules.apply(parts:entries:)`).
+    public func apply(parts: [String]) -> [String] {
+        CorrectionRules.apply(parts: parts, entries: entries)
+    }
 }

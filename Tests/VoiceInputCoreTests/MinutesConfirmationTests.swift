@@ -358,4 +358,102 @@ final class MinutesConfirmationTests: XCTestCase {
         }, true)
         XCTAssertEqual(session.pending.map(\.text), ["始めます。\n続けます。"])
     }
+
+    private func dictionary(_ pairs: KeyValuePairs<String, String>) -> Confirmation.Transform {
+        let entries = pairs.map { DictionaryEntry(wrong: $0.key, right: $0.value) }
+        return { CorrectionRules.apply(parts: $0, entries: entries) }
+    }
+
+    func testDictionaryMatchesAcrossPartsAndKeepsTheirCount() {
+        let entries = [DictionaryEntry(wrong: "スカイタイム", right: "スカイダイブ"),
+                       DictionaryEntry(wrong: "えっとです。", right: " ")]
+        XCTAssertEqual(CorrectionRules.apply(parts: ["スカイ", "タイムです"], entries: entries), ["スカイダイブ", "です"])
+        XCTAssertEqual(CorrectionRules.apply(parts: ["", "えっと", "です。", ""], entries: entries), ["", " ", "", ""])
+        XCTAssertEqual(CorrectionRules.apply(parts: [], entries: entries), [])
+        XCTAssertEqual(CorrectionRules.apply("スカイタイムを始めます", entries: entries), "スカイダイブを始めます")
+        XCTAssertEqual(CorrectionRules.apply("", entries: entries), "")
+    }
+
+    func testSpacingAndWordsFollowTheTextAfterTheDictionary() {
+        let cases: [([String], KeyValuePairs<String, String>, String)] = [
+            (["ブイエス", "Code"], ["ブイエス": "VS"], "VS Code"),
+            (["VS", "コードを開きます"], ["コード": "Code"], "VS Codeを開きます"),
+            (["スカイ", "タイムを始めます。"], ["スカイタイム": "スカイダイブ"], "スカイダイブを始めます。"),
+            // A word is not matched across a line break.
+            (["始めます。", "予定を話します。"], ["ます。予定": "ます。本日の予定"], "始めます。\n予定を話します。")
+        ]
+        for (texts, pairs, expected) in cases {
+            var confirmation = Confirmation(mode: .contextual)
+            var output = ""
+            let pieces = texts.enumerated().map { index, text in
+                Confirmation.Piece(audioRange: (index * 10)..<(index * 10 + 10), text: text)
+            }
+            confirmation.replaceCandidate(pieces, stableCount: pieces.count, revision: 1)
+            // The draft has no line breaks yet, so only there the last entry still matches.
+            if !expected.contains("\n") { XCTAssertEqual(confirmation.draft(dictionary(pairs)), expected) }
+            XCTAssertEqual(confirmation.confirmByRules(transform: dictionary(pairs)) { text, _ in
+                output += text; return true
+            }, true)
+            XCTAssertEqual(output, expected)
+        }
+    }
+
+    func testSentenceEmptiedByTheTransformLeavesOneBreak() throws {
+        let cases: [([Confirmation.Break], String)] = [
+            ([.line, .line], "始めます。\n次の話です。"),
+            ([.paragraph, .line], "始めます。\n\n次の話です。"),
+            ([.line, .paragraph], "始めます。\n\n次の話です。"),
+            ([.sameLine, .line], "始めます。次の話です。")
+        ]
+        for (breaks, expected) in cases {
+            var confirmation = Confirmation(mode: .contextual)
+            var output = ""
+            let piece = Confirmation.Piece(audioRange: 0..<10, text: "始めます。えっとです。次の話です。")
+            confirmation.replaceCandidate([piece], stableCount: 1, revision: 1)
+            let request = try XCTUnwrap(confirmation.beginJudgment())
+            XCTAssertEqual(confirmation.resolve(
+                request, decision: .confirm(pieceCount: 1, leadingBreak: .line, internalBreaks: breaks),
+                transform: dictionary(["えっとです。": " "])) { text, _ in output += text; return true }, .queued)
+            XCTAssertEqual(output, expected)
+        }
+    }
+
+    func testTextEmptiedEntirelySendsNothingAndKeepsItsBreakForTheNextText() throws {
+        let transform = dictionary(["えっとです。": " "])
+        var confirmation = Confirmation(mode: .contextual)
+        var output: [String] = []
+        var ranges: [Range<Int>] = []
+        let enqueue: (String, Range<Int>) -> Bool = { text, range in
+            output.append(text); ranges.append(range); return true
+        }
+        let texts = ["えっとです。", "始めます。", "えっとです。", "次の話です。"]
+        let breaks: [Confirmation.Break] = [.line, .line, .paragraph, .sameLine]
+        for (index, text) in texts.enumerated() {
+            let piece = Confirmation.Piece(audioRange: (index * 10)..<(index * 10 + 10), text: text)
+            confirmation.replaceCandidate([piece], stableCount: 1, revision: index + 1)
+            XCTAssertEqual(confirmation.draft(transform), index % 2 == 0 ? nil : text)
+            let request = try XCTUnwrap(confirmation.beginJudgment())
+            XCTAssertEqual(request.previousText, index < 2 ? nil : "始めます。")
+            XCTAssertEqual(confirmation.resolve(
+                request, decision: .confirm(pieceCount: 1, leadingBreak: breaks[index]),
+                transform: transform, enqueue: enqueue), .queued)
+            XCTAssertNil(confirmation.draft)
+        }
+        // Nothing precedes the first text, and the paragraph break of the dropped text is kept.
+        XCTAssertEqual(output, ["始めます。", "\n\n次の話です。"])
+        XCTAssertEqual(ranges, [10..<20, 30..<40])
+    }
+
+    func testSilenceModeDropsTextEmptiedByTheTransform() {
+        var confirmation = Confirmation(mode: .silence(.init()))
+        var output: [String] = []
+        let pieces = [Confirmation.Piece(audioRange: 0..<16_000, text: "ブイエス"),
+                      Confirmation.Piece(audioRange: 16_000..<32_000, text: "Codeを開きます。えっとです。")]
+        confirmation.replaceCandidate(pieces, stableCount: 2, revision: 1)
+        XCTAssertEqual(confirmation.confirmSilence(
+            through: 32_000, final: true, transform: dictionary(["ブイエス": "VS", "えっとです。": " "])) { text, _ in
+            output.append(text); return true
+        }, 1)
+        XCTAssertEqual(output, ["VS Codeを開きます。"])
+    }
 }

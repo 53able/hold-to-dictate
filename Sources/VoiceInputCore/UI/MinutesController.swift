@@ -26,7 +26,7 @@ final class MinutesController {
 
     init(menuBar: MenuBarController, settings: AppSettings, hotkey: HotkeyMonitor, permissions: PermissionManager,
          isDictationIdle: @escaping () -> Bool, microphoneBlocker: @escaping () -> String?,
-         transcriber: @escaping () -> Transcriber, correct: @escaping (String) -> String,
+         transcriber: @escaping () -> Transcriber, transform: @escaping MinutesConfirmation.Transform,
          notify: @escaping (String) -> Void) {
         self.menuBar = menuBar
         self.settings = settings
@@ -40,7 +40,7 @@ final class MinutesController {
             protection: minutesProtection,
             judge: { [minutesJudge] in try await minutesJudge.decide($0) },
             judgmentPrewarming: minutesJudge.setPrewarming,
-            correct: correct
+            transform: transform
         )
         minutes.allowsDelivery = isDictationIdle
         minutes.onChange = { [weak self] _ in self?.refresh() }

@@ -23,21 +23,36 @@ public enum CorrectionRules {
     /// Replaces every learned `wrong` with its `right`. One left-to-right pass, longest match
     /// first, and replaced text is never re-scanned (no cascading).
     public static func apply(_ text: String, entries: [DictionaryEntry]) -> String {
+        apply(parts: [text], entries: entries)[0]
+    }
+
+    /// Applies the entries to parts that will be joined without a line break, so a `wrong`
+    /// that continues into the next part still matches. The replacement goes to the part
+    /// where the match starts and the count of parts is kept.
+    public static func apply(parts: [String], entries: [DictionaryEntry]) -> [String] {
         let table = entries.filter(isUsable).sorted { $0.wrong.count > $1.wrong.count }
-        guard !table.isEmpty, !text.isEmpty else { return text }
-        let chars = Array(text)
+        guard !table.isEmpty else { return parts }
+        // Per part, so that characters of two parts never merge into one.
+        let pieces = parts.map(Array.init)
+        let chars = pieces.flatMap { $0 }
         let patterns = table.map { (Array($0.wrong), $0.right) }
-        var out = ""
+        var out = [String](repeating: "", count: parts.count)
+        var part = 0
+        var partEnd = pieces.first?.count ?? 0
         var i = 0
         outer: while i < chars.count {
+            while i >= partEnd {
+                part += 1
+                partEnd += pieces[part].count
+            }
             for (pattern, right) in patterns where i + pattern.count <= chars.count {
                 if chars[i..<(i + pattern.count)].elementsEqual(pattern) {
-                    out += right
+                    out[part] += right
                     i += pattern.count
                     continue outer
                 }
             }
-            out.append(chars[i])
+            out[part].append(chars[i])
             i += 1
         }
         return out

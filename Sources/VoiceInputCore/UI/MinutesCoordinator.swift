@@ -114,7 +114,7 @@ public final class MinutesCoordinator {
         }
         let transcriber: any Transcriber
         let language: String?
-        private let correct: (String) -> String
+        let transform: MinutesConfirmation.Transform
         var session: MinutesSession
         var confirmation: MinutesConfirmation
         var policy: MinutesStopPolicy
@@ -190,8 +190,9 @@ public final class MinutesCoordinator {
         var replayRecognitionReported = false
 
         init(destination: (any MinutesTextDestination)?, transcriber: any Transcriber, language: String?,
-             mode: MinutesConfirmation.Mode, now: ContinuousClock.Instant, correct: @escaping (String) -> String) {
-            self.correct = correct
+             mode: MinutesConfirmation.Mode, now: ContinuousClock.Instant,
+             transform: @escaping MinutesConfirmation.Transform) {
+            self.transform = transform
             self.destination = destination
             nextDelivery = now
             lastSpeech = now
@@ -203,23 +204,8 @@ public final class MinutesCoordinator {
             policy = MinutesStopPolicy(startedAt: now, monitorInactivityFromStart: false)
         }
 
-        /// A replacement can blank one sentence of a split result. Its line is dropped.
-        private func correctedDroppingBlankLines(_ text: String) -> String {
-            let leadingBlankLine = "^(?:[ \t　]+\n)+"
-            let replaced = correct(text)
-            let cleaned = replaced.replacingOccurrences(
-                of: "\n[ \t　]+(?=\n|\\z)|" + leadingBlankLine, with: "", options: .regularExpression)
-            // A leading blank line also holds the space that keeps two ASCII words apart.
-            let lostSeparator = text.hasPrefix(" ")
-                && replaced.range(of: leadingBlankLine, options: .regularExpression) != nil
-            return lostSeparator ? " " + cleaned : cleaned
-        }
-
         func enqueue(_ text: String, range: Range<Int>) -> Bool {
-            let corrected = correctedDroppingBlankLines(text)
-            // The session rejects blank text, which would stop the recording.
-            let isBlank = corrected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            guard case .queued = session.confirm(isBlank ? text : corrected, audioRange: range) else { return false }
+            guard case .queued = session.confirm(text, audioRange: range) else { return false }
             return true
         }
     }
@@ -393,7 +379,7 @@ public final class MinutesCoordinator {
     private let recorder: any MinutesAudioCapturing
     private let judge: Judge?
     private let judgmentPrewarming: (@MainActor (Bool) -> Void)?
-    private let correct: (String) -> String
+    private let transform: MinutesConfirmation.Transform
     private let activityFactory: ActivityFactory?
     private let now: () -> ContinuousClock.Instant
     private let automaticUpdates: Bool
@@ -417,22 +403,22 @@ public final class MinutesCoordinator {
 
     convenience init(protection: MinutesProtection, judge: Judge?,
                      judgmentPrewarming: (@MainActor (Bool) -> Void)?,
-                     correct: @escaping (String) -> String = { $0 }) {
+                     transform: @escaping MinutesConfirmation.Transform = { $0 }) {
         self.init(protection: protection, recorder: ContinuousRecorder(), judge: judge,
                   now: { ContinuousClock().now }, automaticUpdates: true,
                   activityFactory: { try SoundAnalysisMinutesVoiceActivity(onUpdate: $0, onFailure: $1) },
-                  judgmentPrewarming: judgmentPrewarming, correct: correct)
+                  judgmentPrewarming: judgmentPrewarming, transform: transform)
     }
 
     init(protection: MinutesProtection, recorder: any MinutesAudioCapturing, judge: Judge?,
          now: @escaping () -> ContinuousClock.Instant, automaticUpdates: Bool = false,
          activityFactory: ActivityFactory? = nil, judgmentPrewarming: (@MainActor (Bool) -> Void)? = nil,
-         correct: @escaping (String) -> String = { $0 }) {
+         transform: @escaping MinutesConfirmation.Transform = { $0 }) {
         self.protection = protection
         self.recorder = recorder
         self.judge = judge
         self.judgmentPrewarming = judgmentPrewarming
-        self.correct = correct
+        self.transform = transform
         self.activityFactory = activityFactory
         self.now = now
         self.automaticUpdates = automaticUpdates
@@ -489,7 +475,7 @@ public final class MinutesCoordinator {
         guard recognition == nil, judgment == nil,
               run.map({ $0.finished && !hasRecovery($0) }) ?? true else { throw StartError.sessionBusy }
         let created = Run(destination: destination, transcriber: transcriber,
-                          language: language, mode: mode, now: now(), correct: correct)
+                          language: language, mode: mode, now: now(), transform: transform)
         if observesReplayCandidateChurn { created.confirmation.observeReplayCandidates() }
         run = created
         do {
@@ -1210,7 +1196,7 @@ public final class MinutesCoordinator {
         switch run.confirmation.mode {
         case .silence:
             var rejected = false
-            run.confirmation.confirmSilence(through: run.frontier, final: final) { text, range in
+            run.confirmation.confirmSilence(through: run.frontier, final: final, transform: run.transform) { text, range in
                 let accepted = run.enqueue(text, range: range)
                 rejected = !accepted
                 return accepted
@@ -1290,7 +1276,8 @@ public final class MinutesCoordinator {
 
     private func confirmContextualByRules(_ run: Run, at time: ContinuousClock.Instant, usePauseRules: Bool = true) {
         guard !run.protected, !run.finished,
-              let accepted = run.confirmation.confirmByRules(usePauseRules: usePauseRules, enqueue: run.enqueue)
+              let accepted = run.confirmation.confirmByRules(usePauseRules: usePauseRules, transform: run.transform,
+                                                             enqueue: run.enqueue)
         else { return }
         guard accepted else {
             stopWithRecovery(run, reason: .capacity, failure: .confirmedOutputRejected)
@@ -1380,7 +1367,8 @@ public final class MinutesCoordinator {
             if observesReplayCandidateChurn, let reason = run.confirmation.replayInvalidation(for: decision) {
                 observeReplayInvalidation(reason, id: ticket, for: run, at: returned)
             }
-            let resolution = run.confirmation.resolve(request, decision: decision, enqueue: run.enqueue)
+            let resolution = run.confirmation.resolve(request, decision: decision, transform: run.transform,
+                                                      enqueue: run.enqueue)
             if resolution == .queued { observeConfirmation(id: ticket, for: run, at: now()) }
             let outcome: ReplayEvent.JudgmentOutcome
             switch resolution {
@@ -1447,7 +1435,7 @@ public final class MinutesCoordinator {
         if let end = run.confirmation.confirmedThrough {
             run.pieces.removeAll { $0.audioRange.upperBound <= end }
         }
-        run.session.setDraft(run.confirmation.draft)
+        run.session.setDraft(run.confirmation.draft(run.transform))
     }
 
     private func beginStop(_ run: Run, reason: StopReason, failure: StopFailure? = nil) {
