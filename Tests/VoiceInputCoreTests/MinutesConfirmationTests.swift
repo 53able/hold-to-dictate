@@ -36,6 +36,50 @@ final class MinutesConfirmationTests: XCTestCase {
         XCTAssertEqual(output, ["VS", " Code", "\n次の話"])
     }
 
+    /// Text sent to the editor when no judgment resolves, all at once or piece by piece.
+    private func published(_ pieces: [Confirmation.Piece], oneByOne: Bool) -> String {
+        var confirmation = Confirmation(mode: .contextual)
+        var output = ""
+        for count in (oneByOne ? 1 : pieces.count)...pieces.count {
+            XCTAssertEqual(confirmation.replaceCandidate(Array(pieces.prefix(count)), stableCount: count, revision: count),
+                           .accepted)
+            XCTAssertTrue(confirmation.publishStableSpeech { text, _ in output += text; return true })
+        }
+        return output
+    }
+
+    func testClearSentenceEndingsBreakLinesWithoutAJudgment() {
+        let cases = [
+            (["会議を始めます。", "資料を共有します。", "日程については"],
+             "会議を始めます。\n資料を共有します。\n日程については"),
+            (["賛成します。", "という意見も"], "賛成します。という意見も"),
+            (["昨日話した", "内容は"], "昨日話した内容は"),
+            (["VS", "Code"], "VS Code")
+        ]
+        for (texts, expected) in cases {
+            let pieces = texts.enumerated().map { index, text in
+                Confirmation.Piece(audioRange: (index * 10)..<(index * 10 + 10), text: text)
+            }
+            XCTAssertEqual(published(pieces, oneByOne: true), expected)
+            XCTAssertEqual(published(pieces, oneByOne: false), expected)
+        }
+    }
+
+    func testSentencesConfirmedTogetherBreakLinesOnlyInContextualMode() throws {
+        let pieces = [Confirmation.Piece(audioRange: 0..<10, text: "会議を始めます。"),
+                      Confirmation.Piece(audioRange: 10..<20, text: "資料を共有します。")]
+        var output: [String] = []
+        let enqueue: (String, Range<Int>) -> Bool = { text, _ in output.append(text); return true }
+        var contextual = Confirmation(mode: .contextual)
+        contextual.replaceCandidate(pieces, stableCount: 2, revision: 1)
+        let request = try XCTUnwrap(contextual.beginJudgment())
+        contextual.resolve(request, decision: .confirm(pieceCount: 2, leadingBreak: .line), enqueue: enqueue)
+        var silence = Confirmation(mode: .silence(.init()))
+        silence.replaceCandidate(pieces, stableCount: 2, revision: 1)
+        silence.confirmSilence(through: 20, final: true, enqueue: enqueue)
+        XCTAssertEqual(output, ["会議を始めます。\n資料を共有します。", "会議を始めます。資料を共有します。"])
+    }
+
     func testReplayCountsOnlyContinuouslyIdenticalResendsAfterValidWait() throws {
         let head = Confirmation.Piece(audioRange: 0..<100, text: "発話")
         let tail = Confirmation.Piece(audioRange: 100..<200, text: "が")

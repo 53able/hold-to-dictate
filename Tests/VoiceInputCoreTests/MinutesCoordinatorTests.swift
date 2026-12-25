@@ -929,7 +929,7 @@ final class MinutesCoordinatorTests: XCTestCase {
                 return coordinator.snapshot.undeliveredCount == 0
             }
 
-            XCTAssertEqual(sent.joined(), "会議を始めます。日程については")
+            XCTAssertEqual(sent.joined(), "会議を始めます。\n日程については")
             XCTAssertEqual(coordinator.confirmedMinutes, sent.joined())
             XCTAssertNil(coordinator.snapshot.draft)
             XCTAssertFalse(coordinator.snapshot.judgmentFailed, "Nothing is left to recover")

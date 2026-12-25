@@ -120,37 +120,12 @@ public struct MinutesJudge: Sendable {
     /// The stable pieces up to the last unambiguous sentence ending, or nil to ask the model.
     static func clearlyEndedCount(_ pieces: [String], stableCount: Int) -> Int? {
         pieces.indices.prefix(stableCount).last { index in
-            let text = pieces[index].trimmingCharacters(in: .whitespacesAndNewlines)
-            let stem = text.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
-            // Recognition may add punctuation even to a filler such as 「まずですね」.
-            guard !stem.hasSuffix("ですね") else { return false }
-            // Plain forms such as 「話した」 may modify the next noun, so they need punctuation.
-            let polite = "(です(か|よ|よね)?|(ます|でした|ました|ません|ください|ましょう|でしょう)(か|よ|ね|よね)?)[。？！?!]?$"
-            guard text.range(of: polite, options: .regularExpression) != nil
-                    || (text.last.map("。？！?!".contains) == true && hasTerminalEnding(text)) else { return false }
-            guard index + 1 < pieces.count else { return true }
-            let next = pieces[index + 1].trimmingCharacters(in: .whitespacesAndNewlines)
-            // A quotation or conjunction can still attach to the sentence.
-            if stem.hasSuffix("か") && next.hasPrefix("どうか") { return false }
-            return !["と", "って", "か", "けど", "けれど", "が", "ので"].contains(where: next.hasPrefix)
+            SentenceEnding.isClear(pieces[index], before: index + 1 < pieces.count ? pieces[index + 1] : nil)
         }.map { $0 + 1 }
     }
 
-    // A grammatical cue, not a decision by itself: some of these endings also modify a noun.
-    static func hasTerminalEnding(_ text: String) -> Bool {
-        let stem = text.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
-        // A filler following a connective does not complete the main clause.
-        if ["てですね", "でですね", "がですね", "をですね", "はですね", "にですね"]
-            .contains(where: stem.hasSuffix) { return false }
-        return ["です", "ます", "でした", "ました", "ません", "ませんでした", "ください",
-            "ですか", "ますか", "ましたか", "でしょうか", "ましょう", "ですよ", "ですね",
-            "だ", "だった", "った", "いた", "した", "れた", "ない", "たい", "ていい",
-            "よう", "ろう", "かな", "よね", "する", "せる", "やす", "える", "いる", "ある"]
-            .contains(where: stem.hasSuffix)
-    }
-
     static func endingHint(_ text: String) -> String {
-        hasTerminalEnding(text) ? "終止形・質問・依頼（通常は完結）" : "文末を文脈から判定"
+        SentenceEnding.hasTerminalEnding(text) ? "終止形・質問・依頼（通常は完結）" : "文末を文脈から判定"
     }
 
     private struct JudgeInput: Encodable {
@@ -193,7 +168,7 @@ public struct MinutesJudge: Sendable {
         // Keep the model focused on one potential boundary even after many pauses.
         // Only use this path if the complete lookahead fits the encoded input budget.
         if input.visibleCount == request.pieces.count,
-           let end = request.pieces.prefix(request.stableCount).lastIndex(where: { Self.hasTerminalEnding($0.text) }) {
+           let end = request.pieces.prefix(request.stableCount).lastIndex(where: { SentenceEnding.hasTerminalEnding($0.text) }) {
             let text = request.pieces.prefix(end + 1).map(\.text).joined()
             let tail = request.pieces.dropFirst(end + 1)
             let next = tail.isEmpty ? nil : tail.map(\.text).joined()

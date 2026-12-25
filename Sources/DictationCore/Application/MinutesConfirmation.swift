@@ -365,17 +365,21 @@ public struct MinutesConfirmation: Sendable {
     ) -> Bool {
         guard count > publishedCount else { return true }
         let range = pieces[publishedCount].audioRange.lowerBound..<pieces[count - 1].audioRange.upperBound
-        let text = TranscriptJoiner.join(pieces[publishedCount..<count].map(\.text))
-        let separator: String
-        if publishedCount > 0 {
-            let previous = pieces[publishedCount - 1].text.trimmingCharacters(in: .whitespacesAndNewlines)
-            separator = TranscriptJoiner.separator(after: previous, before: text)
-        } else {
-            separator = confirmedThrough == nil ? "" : leadingBreak?.rawValue ?? ""
+        var text = publishedCount == 0 && confirmedThrough != nil ? leadingBreak?.rawValue ?? "" : ""
+        for index in publishedCount..<count {
+            if index > 0 { text += separator(before: index) }
+            text += pieces[index].text.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        guard enqueue(separator + text, range) else { return false }
+        guard enqueue(text, range) else { return false }
         publishedCount = count
         return true
+    }
+
+    private func separator(before index: Int) -> String {
+        let previous = pieces[index - 1].text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let next = pieces[index].text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if mode == .contextual, SentenceEnding.isClear(previous, before: next) { return Break.line.rawValue }
+        return TranscriptJoiner.separator(after: previous, before: next)
     }
 
     private mutating func queuePrefix(
