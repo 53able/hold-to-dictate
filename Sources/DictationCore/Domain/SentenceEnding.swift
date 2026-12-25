@@ -20,6 +20,26 @@ package enum SentenceEnding {
         return !["と", "って", "か", "けど", "けれど", "が", "ので"].contains(where: next.hasPrefix)
     }
 
+    /// Splits the text after every punctuated sentence ending that `isClear` accepts.
+    /// Only the whitespace between the returned sentences is dropped.
+    package static func split(_ text: String) -> [String] {
+        var sentences: [String] = []
+        var start = text.startIndex
+        for index in text.indices where "。？！?!".contains(text[index]) {
+            let end = text.index(after: index)
+            // A closing mark or more punctuation still belongs to this sentence.
+            guard end < text.endIndex, !"。？！?!」』）)”\"".contains(text[end]) else { continue }
+            let sentence = text[start..<end].trimmingCharacters(in: .whitespacesAndNewlines)
+            let rest = text[end...].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rest.isEmpty, isClear(sentence, before: rest) else { continue }
+            sentences.append(sentence)
+            start = end
+        }
+        let last = text[start...].trimmingCharacters(in: .whitespacesAndNewlines)
+        if !last.isEmpty { sentences.append(last) }
+        return sentences
+    }
+
     // A grammatical cue, not a decision by itself: some of these endings also modify a noun.
     package static func hasTerminalEnding(_ text: String) -> Bool {
         let stem = text.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
