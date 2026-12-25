@@ -118,7 +118,8 @@ public final class MinutesCoordinator {
         case judgmentInvalidated(id: UUID, reason: MinutesConfirmation.ReplayInvalidation, at: ContinuousClock.Instant)
         case judgmentResolved(id: UUID, outcome: JudgmentOutcome, at: ContinuousClock.Instant)
         case candidateDiagnostics(MinutesConfirmation.ReplayCandidateDiagnostics)
-        case confirmed(id: UUID, range: Range<Int>, at: ContinuousClock.Instant)
+        /// No id when sustained silence, rather than a judgment, confirmed the text.
+        case confirmed(id: UUID?, range: Range<Int>, at: ContinuousClock.Instant)
         case recognitionEnded(RecognitionEnd)
         case finished(stableCandidate: Bool, volatileCandidate: Bool)
     }
@@ -182,6 +183,10 @@ public final class MinutesCoordinator {
         var lastActivitySubmission: ContinuousClock.Instant?
         var lastQualifiedActivity: ContinuousClock.Instant?
         var qualifiedActivityThrough: Int?
+        /// The latest evidence that someone was speaking, for contextual confirmation.
+        var lastSpeech: ContinuousClock.Instant
+        /// `lastSpeech` without loudness, which cannot tell speech from other sounds.
+        var lastVerifiedSpeech: ContinuousClock.Instant
         var confidentNonSpeech: Range<Int>?
         var ambientEvidence: Range<Int>?
         var stationaryAmbience = MinutesStationaryAmbience()
@@ -241,6 +246,8 @@ public final class MinutesCoordinator {
              mode: MinutesConfirmation.Mode, now: ContinuousClock.Instant) {
             self.destination = destination
             nextDelivery = now
+            lastSpeech = now
+            lastVerifiedSpeech = now
             self.transcriber = transcriber
             self.language = language
             session = MinutesSession()
@@ -407,6 +414,10 @@ public final class MinutesCoordinator {
     }
 
     private nonisolated static let sampleRate = 16_000
+    /// Longer than a pause for thought, so the contextual judgment normally decides first.
+    private static let contextualSilence: Duration = .seconds(3)
+    /// Repeated sounds other than speech must not hold text back forever.
+    private static let loudnessExtension: Duration = .seconds(15)
     private let protection: MinutesProtection
     private let recorder: any MinutesAudioCapturing
     private let judge: Judge?
@@ -742,6 +753,7 @@ public final class MinutesCoordinator {
                 processAudio(run)
             }
         }
+        confirmAfterSilence(run, at: now)
         deliver(run, at: now)
         stopTickerIfDone(run)
         publish()
@@ -821,6 +833,7 @@ public final class MinutesCoordinator {
             let clip: AudioClip
             let classifiedNonSpeech = isConfidentQuiet(window.audioRange, in: run)
             run.observeAmbience(window)
+            observeLoudness(window, in: run)
             if classifiedNonSpeech {
                 stream.suppressedRanges.append(window.audioRange)
                 clip = AudioClip(samples: [Float](repeating: 0, count: window.audioRange.count))
@@ -894,6 +907,7 @@ public final class MinutesCoordinator {
             let volatile = update.isPhraseFinal ? nil : piece
             guard applyStreamCandidate(stable: stable, volatile: volatile, run: run, stream: stream) else { return }
             if update.isPhraseFinal { stream.finalizedSpeechRanges.append(translated) }
+            restartSilenceWithoutDetector(run)
         } else if update.isPhraseFinal, stream.volatilePiece != nil {
             guard applyStreamCandidate(stable: run.pieces, volatile: nil, run: run, stream: stream) else { return }
         }
@@ -1010,6 +1024,7 @@ public final class MinutesCoordinator {
             return
         }
         stream.unresolvedAudio.removeAll()
+        restartSilenceWithoutDetector(run)
         startStreaming(transcriber, run: run, baseOffset: stream.submittedThrough)
         publish()
     }
@@ -1050,6 +1065,7 @@ public final class MinutesCoordinator {
            let window = recorder.drain(id: run.id, maxSamples: fetchLimit) {
             let classifiedNonSpeech = isConfidentQuiet(window.audioRange, in: run)
             run.observeAmbience(window)
+            observeLoudness(window, in: run)
             run.assembler.append(window, confirmedQuiet: classifiedNonSpeech)
         }
         // Keep the recorder queue draining into the bounded assembler while
@@ -1197,6 +1213,7 @@ public final class MinutesCoordinator {
         run.processing = nil
         run.processingDeadline = nil
         run.pieces = candidate
+        restartSilenceWithoutDetector(run)
         run.frontier = window.audioRange.upperBound
         confirmAvailable(run)
         publish()
@@ -1270,6 +1287,45 @@ public final class MinutesCoordinator {
                 self.judged(result, request: request, ticket: ticket, run: run)
             }
         }
+    }
+
+    /// The judgment runs only on new speech, so a phrase it left waiting (or
+    /// failed on) would otherwise stay a draft for as long as nobody speaks.
+    private func confirmAfterSilence(_ run: Run, at time: ContinuousClock.Instant) {
+        guard run.stopReason == nil, !run.finished, judgment == nil,
+              run.processing == nil, run.stream?.volatilePiece == nil, run.stream?.inputDeadline == nil,
+              time - run.lastSpeech >= Self.contextualSilence,
+              let accepted = run.confirmation.confirmAfterSilence(enqueue: { text, range in
+                  let accepted = run.enqueue(text, range: range)
+                  if accepted { onReplayEvent?(.confirmed(id: nil, range: range, at: time)) }
+                  return accepted
+              }) else { return }
+        guard accepted else {
+            stopWithRecovery(run, reason: .capacity, failure: .confirmedOutputRejected)
+            return
+        }
+        run.judgmentFailed = false
+        updateDraft(run)
+    }
+
+    /// Without a working speech detector, silence can only be counted from the
+    /// latest loud input, the recognizer's latest text, or its restart after it stalled.
+    private func restartSilenceWithoutDetector(_ run: Run) {
+        guard run.activity == nil || run.activityMonitoringDegraded else { return }
+        run.lastSpeech = now()
+        run.lastVerifiedSpeech = run.lastSpeech
+    }
+
+    /// The recognizer can stay behind while someone keeps talking. Use the
+    /// highest boundary ceiling so ordinary room noise still counts as silence.
+    private func observeLoudness(_ window: ContinuousAudioWindow, in run: Run) {
+        let time = now()
+        guard run.activity == nil || run.activityMonitoringDegraded,
+              time - run.lastVerifiedSpeech < Self.loudnessExtension else { return }
+        let samples = window.clip.samples
+        let power = samples.reduce(Float(0)) { $0 + $1 * $1 } / Float(max(1, samples.count))
+        let ceiling = MinutesAudioAssembler.boundaryThreshold(after: MinutesAudioAssembler.sampleLimit)
+        if power >= ceiling * ceiling { run.lastSpeech = time }
     }
 
     private func releaseJudgment(_ ticket: UUID) -> Bool {
@@ -1527,7 +1583,10 @@ public final class MinutesCoordinator {
 
         let speaking: Bool
         switch update.state {
-        case .speech: speaking = true
+        case .speech:
+            speaking = true
+            run.lastSpeech = observedAt
+            run.lastVerifiedSpeech = observedAt
         case .nonSpeech: speaking = false
         case .unknown:
             suspendInactivity(run, at: observedAt)
