@@ -80,6 +80,38 @@ final class MinutesConfirmationTests: XCTestCase {
         XCTAssertEqual(output, ["会議を始めます。\n資料を共有します。", "会議を始めます。資料を共有します。"])
     }
 
+    func testLongPauseAfterClearEndingStartsParagraphWhetherOrNotItWasConfirmed() throws {
+        // Unrecognized audio leaves less than two seconds of quiet on either side in the fourth case.
+        let cases: [(first: String, nextStart: Int, unrecognized: Range<Int>?, confirmed: String, pending: String)] = [
+            ("会議を始めます。", 48_000, nil, "\n\n", "\n\n"),
+            ("会議を始めます。", 47_999, nil, "\n", "\n"),
+            ("日程については", 48_000, nil, "\n", ""),
+            ("会議を始めます。", 64_000, 40_000..<44_000, "\n", "\n"),
+            ("会議を始めます。", 76_000, 40_000..<44_000, "\n\n", "\n\n")
+        ]
+        for example in cases {
+            for confirmsFirst in [true, false] {
+                let first = Confirmation.Piece(audioRange: 0..<16_000, text: example.first)
+                let next = Confirmation.Piece(audioRange: example.nextStart..<(example.nextStart + 16_000), text: "次の議題は")
+                var confirmation = Confirmation(mode: .contextual)
+                var output: [String] = []
+                let enqueue: (String, Range<Int>) -> Bool = { text, _ in output.append(text); return true }
+                confirmation.replaceCandidate([first], stableCount: 1, revision: 1)
+                XCTAssertTrue(confirmation.publishStableSpeech(enqueue: enqueue))
+                if confirmsFirst {
+                    let request = try XCTUnwrap(confirmation.beginJudgment())
+                    XCTAssertEqual(confirmation.resolve(request, decision: .confirm(pieceCount: 1, leadingBreak: .line),
+                                                        enqueue: enqueue), .queued)
+                }
+                if let gap = example.unrecognized { confirmation.recordUnrecognizedAudio(gap) }
+                XCTAssertEqual(confirmation.replaceCandidate([first, next], stableCount: 2, revision: 2), .accepted)
+                XCTAssertTrue(confirmation.publishStableSpeech(enqueue: enqueue))
+                let separator = confirmsFirst ? example.confirmed : example.pending
+                XCTAssertEqual(output, [example.first, separator + next.text], "\(example), confirmed: \(confirmsFirst)")
+            }
+        }
+    }
+
     func testReplayCountsOnlyContinuouslyIdenticalResendsAfterValidWait() throws {
         let head = Confirmation.Piece(audioRange: 0..<100, text: "発話")
         let tail = Confirmation.Piece(audioRange: 100..<200, text: "が")
