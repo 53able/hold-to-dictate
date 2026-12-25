@@ -994,6 +994,15 @@ final class MinutesCoordinatorTests: XCTestCase {
         XCTAssertEqual(unchanged, "スカイタイムを始めます。\nえっとです。\n\n次はスカイタイムです。")
     }
 
+    func testDictionaryAppliesToTextThatWasSplitIntoLines() async throws {
+        // An entry that spans a sentence mark no longer matches once the line is broken there.
+        let entries = [DictionaryEntry(wrong: "スカイタイム", right: "スカイダイブ"),
+                       DictionaryEntry(wrong: "ます。予定", right: "ます。本日の予定")]
+        let texts = ["スカイタイムを始めます。予定はスカイタイムです。", "次の議題です。", "以上です。"]
+        let text = try await editorText(texts) { CorrectionRules.apply($0, entries: entries) }
+        XCTAssertEqual(text, "スカイダイブを始めます。\n予定はスカイダイブです。\n次の議題です。\n\n以上です。")
+    }
+
     func testLockAfterStopKeepsLateFinalSpeechOutOfTheEditor() async throws {
         let input = TestCapture()
         let lock = TestLockProvider()

@@ -377,11 +377,18 @@ public struct MinutesConfirmation: Sendable {
         }
         for index in publishedCount..<count {
             if index > 0 { text += separator(before: index) }
-            text += pieces[index].text.trimmingCharacters(in: .whitespacesAndNewlines)
+            text += lines(of: pieces[index].text)
         }
         guard enqueue(text, range) else { return false }
         publishedCount = count
         return true
+    }
+
+    /// One recognition result can hold several sentences. Its sentences carry no
+    /// timing, so they get a line break but never a paragraph.
+    private func lines(of text: String) -> String {
+        guard mode == .contextual else { return text.trimmingCharacters(in: .whitespacesAndNewlines) }
+        return SentenceEnding.split(text).joined(separator: Break.line.rawValue)
     }
 
     private func separator(before index: Int) -> String {
