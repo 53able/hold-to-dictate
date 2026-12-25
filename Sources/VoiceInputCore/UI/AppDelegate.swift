@@ -139,6 +139,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         minutesTimer?.invalidate()
         hotkey.stop()
+        PasteInserter.restoreClipboardBeforeExit()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

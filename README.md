@@ -107,7 +107,7 @@ env -u VIRTUAL_ENV -u CONDA_PREFIX uv run --no-project python -I Scripts/check_a
 
 1 回の発話ごとに 1 行の JSON を `~/Library/Logs/VoiceInput/metrics.jsonl` に追記する（メニューの「メトリクスログを開く」で Finder に表示）。主なフィールド:
 
-- `releaseToOutputMs`: キーを離してから貼り付け完了まで
+- `releaseToOutputMs`: キーを離してから Cmd+V を送るまで。自分の貼り付け後のクリップボード復元待ち（0.5 秒）は含まないが、直前の貼り付けの復元が終わっていなければその残り時間は含む。復元待ちを含めていた以前の版のログとは、`insertMs` とあわせて約 500ms の差がある
 - `recordStopToTranscribedMs` / `cleanupMs` / `insertMs`: 段階別の所要時間。先行処理では、離した後に実際に待った時間だけを数える。
   - `recordStopToTranscribedMs`: 離してから全区間の認識が終わるまで。区間は 1 つずつ順に処理するため、前の区間の整形待ちも含む。離す前に終わっていれば 0 に近い。
   - `cleanupMs`: 離した時点と最後の認識完了の遅い方から、全区間の整形が終わるまで。整形オフでは出力しない。
