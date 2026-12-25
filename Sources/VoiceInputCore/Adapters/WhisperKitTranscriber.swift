@@ -31,7 +31,7 @@ public final class WhisperKitTranscriber: MinutesTimedTranscriber, @unchecked Se
         try await transcribeAligned(clip, language: language).pieces
     }
 
-    func transcribeAligned(_ clip: AudioClip, language: String?) async throws -> MinutesTimedResult {
+    public func transcribeAligned(_ clip: AudioClip, language: String?) async throws -> MinutesTimedResult {
         guard clip.sampleRate == 16_000 else { throw TimingFailure.invalidAlignment }
         guard clip.duration >= Self.minimumDuration, !SpeechGate.isSilent(clip.samples) else {
             return MinutesTimedResult(pieces: [])
@@ -42,7 +42,7 @@ public final class WhisperKitTranscriber: MinutesTimedTranscriber, @unchecked Se
         return try Self.alignedResult(from: segments, sampleCount: clip.samples.count)
     }
 
-    enum TimingFailure: Error {
+    enum TimingFailure: MinutesClipRecoverableFailure {
         case invalidAlignment
         case inferenceTimedOut
     }

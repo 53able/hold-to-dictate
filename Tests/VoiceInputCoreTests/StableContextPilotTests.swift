@@ -196,7 +196,7 @@ final class StableContextPilotTests: XCTestCase {
                 let end: Int?
                 let duration = result.elapsed.components
                 let elapsedMs = Int(duration.seconds * 1_000 + duration.attoseconds / 1_000_000_000_000_000)
-                if elapsedMs >= Int(MinutesJudge.timeoutSeconds * 1_000) {
+                if elapsedMs >= Int(MinutesCoordinator.judgmentTimeoutSeconds * 1_000) {
                     outcome = .deadline
                     end = nil
                 } else if let choice = result.choice {
@@ -292,7 +292,7 @@ final class StableContextPilotTests: XCTestCase {
                 bothProposedSameConfirmation += 1
                 if reduced.disposition == .queued {
                     bothProposedSameAndReducedQueued += 1
-                    if reduced.elapsed < .seconds(MinutesJudge.timeoutSeconds) {
+                    if reduced.elapsed < .seconds(MinutesCoordinator.judgmentTimeoutSeconds) {
                         sameAndReducedQueuedWithinDeadline += 1
                     }
                 }
