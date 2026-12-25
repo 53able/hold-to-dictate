@@ -43,6 +43,44 @@ final class MinutesJudgeTests: XCTestCase {
         XCTAssertEqual(MinutesJudge.endingHint("確認できますか？ "), MinutesJudge.endingHint("確認できます"))
         XCTAssertNotEqual(MinutesJudge.endingHint("確認できますが、"), MinutesJudge.endingHint("確認できます"))
     }
+
+    func testOnlyUnambiguousEndingsSkipTheModel() {
+        let cases: [(pieces: [String], stable: Int, expected: Int?)] = [
+            (["会議を始めます。"], 1, 1),
+            (["質問はありますか"], 1, 1),
+            (["決算は黒字だった。"], 1, 1),
+            (["そろそろ始めましょうか"], 1, 1),
+            (["来週対応しますね。"], 1, 1),
+            (["会議を始めます。", "議題は三つあります。", "最初に"], 3, 2),
+            // Tentative text is context only.
+            (["会議を始めます。", "議題は三つあります。"], 1, 1),
+            (["議題は"], 1, nil),
+            // Plain forms without punctuation may modify the next noun.
+            (["昨日話した"], 1, nil),
+            (["まずですね"], 1, nil),
+            (["追加費用がかかるなら"], 1, nil),
+            // The next words quote or continue the sentence.
+            (["この案に賛成します。", "という意見もありましたが"], 1, nil),
+            (["今月中に提出できます。", "かどうか確認してください"], 1, nil),
+            (["会議を始めます。", "この案に賛成します。", "という意見も"], 2, 1),
+            ([], 0, nil)
+        ]
+        for (pieces, stable, expected) in cases {
+            XCTAssertEqual(MinutesJudge.clearlyEndedCount(pieces, stableCount: stable), expected, "\(pieces)")
+        }
+    }
+
+    func testClearEndingIsConfirmedWithoutTheModel() async throws {
+        var confirmation = MinutesConfirmation(mode: .contextual)
+        XCTAssertEqual(confirmation.replaceCandidate([
+            .init(audioRange: 0..<16_000, text: "会議を始めます。"),
+            .init(audioRange: 16_000..<32_000, text: "最初に")
+        ], stableCount: 1, revision: 1), .accepted)
+        let request = try XCTUnwrap(confirmation.beginJudgment())
+        guard case .confirm(1, .line) = try await MinutesJudge().decide(request) else {
+            return XCTFail("A clear ending must be confirmed")
+        }
+    }
 }
 
 @MainActor

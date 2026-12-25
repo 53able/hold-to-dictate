@@ -431,7 +431,7 @@ final class MinutesCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.recovery()?.draft, "日程については")
     }
 
-    func testStreamEOFFinalJudgmentConfirmsPrefixOnceAndKeepsRemainder() async throws {
+    func testStreamEOFJudgesTheTailAfterConfirmingPrefixAndKeepsRemainder() async throws {
         let input = TestCapture()
         let probe = FinalJudgmentProbe(.confirmPrefix)
         let coordinator = MinutesCoordinator(
@@ -447,9 +447,26 @@ final class MinutesCoordinatorTests: XCTestCase {
         for _ in 0..<5 { coordinator.update() }
 
         let calls = await probe.calls
-        XCTAssertEqual(calls, 1)
+        XCTAssertEqual(calls, 2)
         XCTAssertEqual(coordinator.recovery()?.pending, ["会議を始めます。"])
         XCTAssertEqual(coordinator.recovery()?.draft, "日程については")
+    }
+
+    func testStreamEOFConfirmsCompleteTailAfterPrefix() async throws {
+        let input = TestCapture()
+        let coordinator = MinutesCoordinator(
+            protection: MinutesProtection(notifications: NotificationCenter(), permitsSleepOnly: true),
+            recorder: input, judge: { _ in .confirm(pieceCount: 1, leadingBreak: .line) }, now: { .now })
+        try coordinator.start(mode: .contextual, transcriber: EOFStreamingRecognition(), language: "ja")
+        input.addVoice()
+        coordinator.stop()
+        await eventually {
+            coordinator.update()
+            return !coordinator.snapshot.isFinishing
+        }
+
+        XCTAssertEqual(coordinator.recovery()?.pending.count, 2)
+        XCTAssertNil(coordinator.recovery()?.draft)
     }
 
     func testJudgmentJustBeforeDeadlineCanConfirmStableSpeech() async throws {
@@ -2181,7 +2198,7 @@ private actor FinalJudgmentProbe {
         switch outcome {
         case .wait: return .wait
         case .fail: throw Failure.inference
-        case .confirmPrefix: return .confirm(pieceCount: 1, leadingBreak: .line)
+        case .confirmPrefix: return request.pieces.count > 1 ? .confirm(pieceCount: 1, leadingBreak: .line) : .wait
         }
     }
 }

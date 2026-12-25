@@ -215,7 +215,7 @@ final class MeetingReplayTests: XCTestCase {
             let failures = completed.filter {
                 $0.expired || $0.outcome == .error || $0.outcome == .timedOut || $0.outcome == .queueRejected
             }
-            let final = requests.values.filter(\.final)
+            let final = requests.values.filter(\.final).sorted { $0.sequence < $1.sequence }
             if let head = stableHead { longestStableWait = max(longestStableWait, Self.ms(head.at, .now)) }
             print("meeting quality30 totals", "requests", requests.count, "completed", completed.count,
                   "failedCompleted", failures.count, "pending", requests.count - completed.count,
@@ -227,7 +227,7 @@ final class MeetingReplayTests: XCTestCase {
             Self.report("successful-request-to-resolution", successfulAfter)
             Self.report("eligible-to-confirmed", acceptedAfter)
             if churn { reportChurn() }
-            if let request = final.first {
+            if let request = final.last {
                 print("meeting quality30 final", request.outcome?.rawValue ?? "pending")
                 XCTAssertTrue(request.outcome == .queued || request.outcome == .waiting,
                               "Final judgment did not return an accepted contextual decision")
@@ -238,7 +238,7 @@ final class MeetingReplayTests: XCTestCase {
             XCTAssertNotNil(finished, "Missing normal finish")
             XCTAssertEqual(recognitionEnds, [.normal], "Recognizer did not finish normally")
             XCTAssertTrue(orderedConfirmations, "Confirmed ranges overlap or were reordered")
-            XCTAssertLessThanOrEqual(final.count, 1)
+            XCTAssertTrue(final.dropLast().allSatisfy { $0.outcome == .queued }, "Final judgment repeated without progress")
             XCTAssertEqual(requests.count, completed.count, "A judgment never returned")
         }
 

@@ -54,6 +54,10 @@ public struct MinutesJudge: Sendable {
 
     public func decide(_ request: MinutesConfirmation.Request) async throws -> MinutesConfirmation.Decision {
         try Task.checkCancellation()
+        // The model can keep waiting on complete sentences, which holds back every later one too.
+        if let count = Self.clearlyEndedCount(request.pieces.map(\.text), stableCount: request.stableCount) {
+            return .confirm(pieceCount: count, leadingBreak: .line)
+        }
         #if canImport(FoundationModels)
         if #available(macOS 26.0, *), isAvailable {
             do {
@@ -115,7 +119,23 @@ public struct MinutesJudge: Sendable {
         return best
     }
 
-    // A grammatical cue for the model, never a decision or a replacement for the transcript.
+    /// The stable pieces up to the last unambiguous sentence ending, or nil to ask the model.
+    static func clearlyEndedCount(_ pieces: [String], stableCount: Int) -> Int? {
+        pieces.indices.prefix(stableCount).last { index in
+            let text = pieces[index].trimmingCharacters(in: .whitespacesAndNewlines)
+            // Plain forms such as 「話した」 may modify the next noun, so they need punctuation.
+            // 「ですね」 is also a filler, as in 「まずですね」.
+            let polite = "(です(か|よ|よね)?|(ます|でした|ました|ません|ください|ましょう|でしょう)(か|よ|ね|よね)?)[。？！?!]?$"
+            guard text.range(of: polite, options: .regularExpression) != nil
+                    || (text.last.map("。？！?!".contains) == true && hasTerminalEnding(text)) else { return false }
+            guard index + 1 < pieces.count else { return true }
+            let next = pieces[index + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+            // A quotation or conjunction can still attach to the sentence.
+            return !["と", "って", "か", "けど", "けれど", "が、", "ので"].contains(where: next.hasPrefix)
+        }.map { $0 + 1 }
+    }
+
+    // A grammatical cue, not a decision by itself: some of these endings also modify a noun.
     static func hasTerminalEnding(_ text: String) -> Bool {
         let stem = text.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
         // A filler following a connective does not complete the main clause.

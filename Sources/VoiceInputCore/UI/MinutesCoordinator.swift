@@ -1245,7 +1245,7 @@ public final class MinutesCoordinator {
                 guard !run.finalJudgmentRequested else { return }
                 run.confirmation.retryJudgment()
             } else {
-                // Leave the final recognition results to the one judgment at EOF.
+                // Leave the final recognition results to the judgment at EOF.
                 guard run.stopReason == nil else { return }
                 // Retry failed inference only on new stable speech, never on a timer.
                 if run.judgmentFailed,
@@ -1389,6 +1389,8 @@ public final class MinutesCoordinator {
             case .queueRejected: outcome = .queueRejected
             }
             onReplayEvent?(.judgmentResolved(id: ticket, outcome: outcome, at: returned))
+            // A confirmed prefix leaves a tail that still needs its own judgment at EOF.
+            if resolution == .queued { run.finalJudgmentRequested = false }
             if resolution == .queueRejected {
                 beginStop(run, reason: .capacity, failure: .confirmedOutputRejected)
                 finishWithoutFurtherRecognition(run)
