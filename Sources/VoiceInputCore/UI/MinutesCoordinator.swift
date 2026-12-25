@@ -449,7 +449,8 @@ public final class MinutesCoordinator {
             hasRecovery: allowed && run.map(hasRecovery) == true,
             hasRetainedContent: run.map(hasRecovery) == true,
             hasUnrecognizedAudio: allowed && run?.retainedAudio.isEmpty == false,
-            judgmentFailed: allowed && run?.judgmentFailed == true
+            // With everything already sent, a failed boundary leaves no draft to recover.
+            judgmentFailed: allowed && run?.judgmentFailed == true && run?.session.draft != nil
         )
     }
 
@@ -777,7 +778,7 @@ public final class MinutesCoordinator {
                 stopWithRecovery(run, reason: .capacity, failure: .streamUnresolvedLimit)
                 return
             }
-            let shortPause = run.confirmation.mode == .contextual && run.destination != nil && stream.canUseShortPause
+            let shortPause = run.confirmation.mode == .contextual && run.activeDestination != nil && stream.canUseShortPause
             let windowSize = stream.rotationFrameSize(shortPause: shortPause) ?? Self.sampleRate / 10
             let fetchLimit = min(windowSize, room, recognitionAllowance(for: run, status: current))
             guard fetchLimit > 0, draining || current.pendingSampleCount >= fetchLimit,
@@ -1190,7 +1191,8 @@ public final class MinutesCoordinator {
                 finishWithoutFurtherRecognition(run)
             }
         case .contextual:
-            if run.stopReason == nil, run.stream != nil, !run.pieces.isEmpty, run.activeDestination != nil {
+            // The recognizer can finalize the last words after a stop. Send those too.
+            if run.stream != nil, !run.pieces.isEmpty, run.activeDestination != nil {
                 guard run.confirmation.publishStableSpeech(enqueue: run.enqueue) else {
                     updateDraft(run)
                     stopWithRecovery(run, reason: .capacity, failure: .confirmedOutputRejected)
@@ -1258,17 +1260,22 @@ public final class MinutesCoordinator {
         guard run.stopReason == nil, !run.finished, judgment == nil,
               run.processing == nil, run.stream?.volatilePiece == nil, run.stream?.inputDeadline == nil,
               time - run.lastSpeech >= Self.contextualSilence,
-              let accepted = run.confirmation.confirmAfterSilence(enqueue: { text, range in
-                  let accepted = run.enqueue(text, range: range)
-                  if accepted { onReplayEvent?(.confirmed(id: nil, range: range, at: time)) }
-                  return accepted
-              }) else { return }
+              let accepted = run.confirmation.confirmAfterSilence(enqueue: run.enqueue) else { return }
         guard accepted else {
             stopWithRecovery(run, reason: .capacity, failure: .confirmedOutputRejected)
             return
         }
+        observeConfirmation(id: nil, for: run, at: time)
         run.judgmentFailed = false
         updateDraft(run)
+    }
+
+    /// Reports the closed sentence even when a live editor already received its text.
+    /// Call before `updateDraft` drops the confirmed pieces.
+    private func observeConfirmation(id: UUID?, for run: Run, at instant: ContinuousClock.Instant) {
+        guard let onReplayEvent, let start = run.pieces.first?.audioRange.lowerBound,
+              let end = run.confirmation.confirmedThrough, start < end else { return }
+        onReplayEvent(.confirmed(id: id, range: start..<end, at: instant))
     }
 
     /// Without a working speech detector, silence can only be counted from the
@@ -1339,11 +1346,8 @@ public final class MinutesCoordinator {
             if observesReplayCandidateChurn, let reason = run.confirmation.replayInvalidation(for: decision) {
                 observeReplayInvalidation(reason, id: ticket, for: run, at: returned)
             }
-            let resolution = run.confirmation.resolve(request, decision: decision) { text, range in
-                let accepted = run.enqueue(text, range: range)
-                if accepted { onReplayEvent?(.confirmed(id: ticket, range: range, at: now())) }
-                return accepted
-            }
+            let resolution = run.confirmation.resolve(request, decision: decision, enqueue: run.enqueue)
+            if resolution == .queued { observeConfirmation(id: ticket, for: run, at: now()) }
             let outcome: ReplayEvent.JudgmentOutcome
             switch resolution {
             case .waiting: outcome = .waiting
