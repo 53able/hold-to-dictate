@@ -112,9 +112,6 @@ final class MinutesController {
         }
         if snapshot.hasRecovery, let problem = minutesDeliveryProblem(for: snapshot) { return problem }
         if snapshot.hasRecovery { return "開始前に前回の議事録を確認し、必要な内容を保存してから破棄してください" }
-        if settings.minutesOverlay && !minutesJudge.isAvailable {
-            return "端末内AIを利用できません。議事録設定でオーバーレイをオフにすると無音設定で開始できます"
-        }
         if !isDictationIdle() { return "音声入力が完了してから開始してください" }
         return nil
     }
@@ -234,10 +231,6 @@ final class MinutesController {
     }
 
     func toggleOverlay() {
-        if !settings.minutesOverlay && !minutesJudge.isAvailable {
-            showNotice("文脈判定には端末内AIが必要です。オーバーレイはオフのままです")
-            return
-        }
         settings.minutesOverlay.toggle()
         minutes.setMode(minutesMode)
         refresh()

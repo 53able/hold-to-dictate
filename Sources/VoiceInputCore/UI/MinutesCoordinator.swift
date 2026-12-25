@@ -64,7 +64,7 @@ public final class MinutesCoordinator {
         case judgmentInvalidated(id: UUID, reason: MinutesConfirmation.ReplayInvalidation, at: ContinuousClock.Instant)
         case judgmentResolved(id: UUID, outcome: JudgmentOutcome, at: ContinuousClock.Instant)
         case candidateDiagnostics(MinutesConfirmation.ReplayCandidateDiagnostics)
-        /// No id when sustained silence closes the sentence.
+        /// A nil id marks confirmation by rules.
         case confirmed(id: UUID?, range: Range<Int>, at: ContinuousClock.Instant)
         case recognitionEnded(RecognitionEnd)
         case finished(stableCandidate: Bool, volatileCandidate: Bool)
@@ -178,11 +178,12 @@ public final class MinutesCoordinator {
         var protected = false
         var finished = false
         var judgmentInvalidated = false
-        var lastJudgedEnd = 0
         var judgmentFailed = false
         var finalJudgmentRequested = false
         var judgmentDeadline: ContinuousClock.Instant?
         var judgmentTimedOut = false
+        var contextualDeadline: ContinuousClock.Instant?
+        var judgmentRetried = false
         var replayRequestCount = 0
         var replayInvalidationReported = false
         var replayStableHead: MinutesConfirmation.Piece?
@@ -382,6 +383,7 @@ public final class MinutesCoordinator {
     }
 
     nonisolated static let judgmentTimeoutSeconds: TimeInterval = 4
+    private static let contextualTimeout: Duration = .seconds(6)
     private nonisolated static let sampleRate = 16_000
     /// Longer than a pause for thought, so the contextual judgment normally decides first.
     private static let contextualSilence: Duration = .seconds(3)
@@ -542,7 +544,11 @@ public final class MinutesCoordinator {
             judgment?.cancel()
         }
         run.confirmation.setMode(mode)
-        if changed, mode != .contextual { judgmentPrewarming?(false) }
+        if changed {
+            run.contextualDeadline = nil
+            run.judgmentRetried = false
+            if mode != .contextual { judgmentPrewarming?(false) }
+        }
         run.judgmentFailed = mode == .contextual && judgment != nil && run.judgmentTimedOut
         confirmAvailable(run)
         if changed { prewarmJudgment(for: run) }
@@ -726,6 +732,9 @@ public final class MinutesCoordinator {
             } else {
                 processAudio(run)
             }
+        }
+        if let deadline = run.contextualDeadline, now >= deadline {
+            confirmContextualByRules(run, at: now)
         }
         confirmAfterSilence(run, at: now)
         deliver(run, at: now)
@@ -1212,43 +1221,39 @@ public final class MinutesCoordinator {
                 finishWithoutFurtherRecognition(run)
             }
         case .contextual:
-            // The recognizer can finalize the last words after a stop. Send those too.
-            if run.stream != nil, !run.pieces.isEmpty, run.activeDestination != nil {
-                guard run.confirmation.publishStableSpeech(enqueue: run.enqueue) else {
-                    updateDraft(run)
-                    stopWithRecovery(run, reason: .capacity, failure: .confirmedOutputRejected)
-                    return
-                }
-                deliver(run, at: now())
-            }
             updateDraft(run)
-            if let observe = onReplayEvent, run.replayStableHead != run.pieces.first {
-                run.replayStableHead = run.pieces.first
+            let head = run.confirmation.stableHead
+            if let observe = onReplayEvent, run.replayStableHead != head {
+                run.replayStableHead = head
                 observe(.stableHead(run.replayStableHead?.audioRange, at: now()))
             }
-            guard judgment == nil, let judge else { return }
+            guard head != nil else { return }
+            let started = now()
+            let totalDeadline = run.contextualDeadline ?? started.advanced(by: Self.contextualTimeout)
+            if started >= totalDeadline {
+                confirmContextualByRules(run, at: started)
+                return
+            }
+            if judgment != nil {
+                run.contextualDeadline = totalDeadline
+                return
+            }
+            guard let judge else { return }
             if final {
-                guard !run.finalJudgmentRequested else { return }
+                if run.finalJudgmentRequested {
+                    confirmContextualByRules(run, at: started, usePauseRules: false)
+                    return
+                }
                 run.confirmation.retryJudgment()
             } else {
                 // Leave the final recognition results to the judgment at EOF.
                 guard run.stopReason == nil else { return }
-                // Retry failed inference only on new stable speech, never on a timer.
-                if run.judgmentFailed,
-                   (run.pieces.last?.audioRange.upperBound ?? 0) > run.lastJudgedEnd {
-                    run.judgmentFailed = false
-                    run.confirmation.retryJudgment()
-                }
-                guard !run.judgmentFailed else { return }
             }
             guard let request = run.confirmation.beginJudgment() else { return }
-            if final {
-                run.finalJudgmentRequested = true
-                run.judgmentFailed = false
-            }
-            run.lastJudgedEnd = run.pieces.last?.audioRange.upperBound ?? 0
-            let started = now()
-            let deadline = started.advanced(by: .seconds(Self.judgmentTimeoutSeconds))
+            run.contextualDeadline = totalDeadline
+            run.finalJudgmentRequested = final
+            run.judgmentFailed = false
+            let deadline = min(totalDeadline, started.advanced(by: .seconds(Self.judgmentTimeoutSeconds)))
             run.judgmentDeadline = deadline
             run.judgmentTimedOut = false
             let ticket = UUID()
@@ -1275,23 +1280,34 @@ public final class MinutesCoordinator {
         }
     }
 
-    /// The judgment runs only on new speech, so a phrase it left waiting (or
-    /// failed on) would otherwise stay a draft for as long as nobody speaks.
+    /// A normal wait can end after sustained silence while no inference is active.
     private func confirmAfterSilence(_ run: Run, at time: ContinuousClock.Instant) {
         guard run.stopReason == nil, !run.finished, judgment == nil,
               run.processing == nil, run.stream?.volatilePiece == nil, run.stream?.inputDeadline == nil,
-              time - run.lastSpeech >= Self.contextualSilence,
-              let accepted = run.confirmation.confirmAfterSilence(enqueue: run.enqueue) else { return }
+              time - run.lastSpeech >= Self.contextualSilence else { return }
+        confirmContextualByRules(run, at: time, usePauseRules: false)
+    }
+
+    private func confirmContextualByRules(_ run: Run, at time: ContinuousClock.Instant, usePauseRules: Bool = true) {
+        guard !run.protected, !run.finished,
+              let accepted = run.confirmation.confirmByRules(usePauseRules: usePauseRules, enqueue: run.enqueue)
+        else { return }
         guard accepted else {
             stopWithRecovery(run, reason: .capacity, failure: .confirmedOutputRejected)
             return
         }
+        if judgment != nil {
+            run.judgmentInvalidated = true
+            judgment?.cancel()
+        }
+        run.contextualDeadline = nil
+        run.judgmentRetried = false
+        run.finalJudgmentRequested = false
         observeConfirmation(id: nil, for: run, at: time)
         run.judgmentFailed = false
         updateDraft(run)
     }
 
-    /// Reports the closed sentence even when a live editor already received its text.
     /// Call before `updateDraft` drops the confirmed pieces.
     private func observeConfirmation(id: UUID?, for run: Run, at instant: ContinuousClock.Instant) {
         guard let onReplayEvent, let start = run.pieces.first?.audioRange.lowerBound,
@@ -1348,21 +1364,18 @@ public final class MinutesCoordinator {
         }
         if expired {
             onReplayEvent?(.judgmentResolved(id: ticket, outcome: .timedOut, at: returned))
-            run.confirmation.abandon(request)
-            run.judgmentFailed = true
-            // A stable update may have arrived while the old task occupied
-            // the slot. Reuse the normal live retry guard after it drains.
-            confirmAvailable(run)
+            handleJudgmentFailure(run, request: request, at: returned)
             prewarmJudgment(for: run)
             publish()
             return
         }
         switch result {
         case .failure(let error):
-            run.confirmation.abandon(request)
-            run.judgmentFailed = true
             onReplayEvent?(.judgmentResolved(id: ticket, outcome: error is CancellationError ? .cancelled : .error,
                                              at: returned))
+            let failure = error as? MinutesJudge.Failure
+            handleJudgmentFailure(run, request: request, at: returned,
+                                  retryable: failure != .unavailable && failure != .candidateTooLarge)
         case .success(let decision):
             if observesReplayCandidateChurn, let reason = run.confirmation.replayInvalidation(for: decision) {
                 observeReplayInvalidation(reason, id: ticket, for: run, at: returned)
@@ -1378,7 +1391,13 @@ public final class MinutesCoordinator {
             }
             onReplayEvent?(.judgmentResolved(id: ticket, outcome: outcome, at: returned))
             // A confirmed prefix leaves a tail that still needs its own judgment at EOF.
-            if resolution == .queued { run.finalJudgmentRequested = false }
+            if resolution == .queued || resolution == .waiting {
+                run.contextualDeadline = nil
+                run.judgmentRetried = false
+            }
+            if resolution == .queued || resolution == .stale {
+                run.finalJudgmentRequested = false
+            }
             if resolution == .queueRejected {
                 beginStop(run, reason: .capacity, failure: .confirmedOutputRejected)
                 finishWithoutFurtherRecognition(run)
@@ -1388,6 +1407,27 @@ public final class MinutesCoordinator {
         confirmAvailable(run)
         prewarmJudgment(for: run)
         publish()
+    }
+
+    private func handleJudgmentFailure(_ run: Run, request: MinutesConfirmation.Request,
+                                       at time: ContinuousClock.Instant, retryable: Bool = true) {
+        let canRetry = run.confirmation.canRetry(request)
+        run.confirmation.abandon(request)
+        if !canRetry {
+            run.judgmentFailed = false
+            run.finalJudgmentRequested = false
+            confirmAvailable(run)
+            return
+        }
+        run.judgmentFailed = true
+        if retryable, !run.judgmentRetried, let deadline = run.contextualDeadline, time < deadline {
+            run.judgmentRetried = true
+            run.finalJudgmentRequested = false
+            run.confirmation.retryJudgment()
+            confirmAvailable(run)
+        } else {
+            confirmContextualByRules(run, at: time)
+        }
     }
 
     private func observeReplayInvalidation(_ reason: MinutesConfirmation.ReplayInvalidation, id: UUID,
@@ -1443,9 +1483,8 @@ public final class MinutesCoordinator {
     private func finish(_ run: Run) {
         observeRecognitionEnd(.normal, for: run)
         confirmAvailable(run, final: true)
-        if run.confirmation.mode == .contextual, run.judgmentDeadline != nil, !run.judgmentFailed { return }
-        if run.confirmation.mode == .contextual, judgment != nil, run.judgmentTimedOut,
-           !run.pieces.isEmpty { run.judgmentFailed = true }
+        guard !run.finished else { return }
+        if run.confirmation.mode == .contextual, run.confirmation.stableHead != nil { return }
         run.session.closeConfirmation()
         run.finished = true
         if let diagnostics = run.confirmation.replayCandidateDiagnostics {

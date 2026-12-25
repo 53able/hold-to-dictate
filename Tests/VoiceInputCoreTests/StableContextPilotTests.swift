@@ -350,7 +350,7 @@ final class StableContextPilotTests: XCTestCase {
         let choice: Int
         switch decision {
         case .wait: choice = 0
-        case .confirm(let count, _): choice = count
+        case .confirm(let count, _, _): choice = count
         }
         return Observation(choice: choice, disposition: confirmation.resolve(request, decision: decision) { _, _ in true },
                            elapsed: elapsed)

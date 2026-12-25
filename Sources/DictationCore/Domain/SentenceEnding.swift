@@ -20,9 +20,9 @@ package enum SentenceEnding {
         return !["と", "って", "か", "けど", "けれど", "が", "ので"].contains(where: next.hasPrefix)
     }
 
-    /// Splits the text after every punctuated sentence ending that `isClear` accepts.
-    /// Only the whitespace between the returned sentences is dropped.
-    package static func split(_ text: String) -> [String] {
+    /// Candidate boundaries for the model can include punctuation after an
+    /// interjection. Rule-based formatting accepts only clear endings.
+    package static func split(_ text: String, includeUncertainEndings: Bool = false) -> [String] {
         var sentences: [String] = []
         var start = text.startIndex
         for index in text.indices where "。？！?!".contains(text[index]) {
@@ -31,7 +31,9 @@ package enum SentenceEnding {
             guard end < text.endIndex, !"。、？！?!…」』）)】］〉》｣”\"".contains(text[end]) else { continue }
             let sentence = text[start..<end].trimmingCharacters(in: .whitespacesAndNewlines)
             let rest = text[end...].trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !rest.isEmpty, isClear(sentence, before: rest) else { continue }
+            let hasWords = !sentence.trimmingCharacters(in: .punctuationCharacters.union(.whitespaces)).isEmpty
+            guard !rest.isEmpty, isClear(sentence, before: rest) || (includeUncertainEndings && hasWords)
+            else { continue }
             sentences.append(sentence)
             start = end
         }
