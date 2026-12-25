@@ -38,8 +38,19 @@ public struct RuleCleaner: Cleaner {
     static func removingFillers(_ input: String) -> String {
         let removed = removeFillers(input)
         guard removed != input else { return input }
-        let s = tidyCommas(removed).trimmingCharacters(in: .whitespacesAndNewlines)
-        return s.unicodeScalars.contains(where: { CharacterSet.alphanumerics.contains($0) }) ? s : ""
+        // The input can hold several sentences. One that was only fillers goes with its mark.
+        var kept = ""
+        var sentence = ""
+        func keepSentence() {
+            if sentence.unicodeScalars.contains(where: { CharacterSet.alphanumerics.contains($0) }) { kept += sentence }
+            sentence = ""
+        }
+        for character in tidyCommas(removed) {
+            sentence.append(character)
+            if "。？！?!".contains(character) { keepSentence() }
+        }
+        keepSentence()
+        return kept.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     // MARK: - Whitespace
@@ -75,8 +86,9 @@ public struct RuleCleaner: Cleaner {
     private static let clauseStart = "(^|[。！？!?\\n、，,])[ ]*"
 
     /// Fillers that are never the prefix of a real word; dropped wherever they appear.
-    /// `(?<!え)` keeps the tail of ええっと from being matched on its own.
-    private static let alwaysFiller = "(?<!え)(?:えーっと|えーと|えっと)|うーん(?!と)"
+    /// The lookbehinds keep the tail of a longer word (ええっと, へえーと, ううーん) from being
+    /// matched on its own.
+    private static let alwaysFiller = "(?<![えへ])(?:えーっと|えーと|えっと)|(?<!う)うーん(?!と)"
     /// Fillers that can be the prefix of real words (あのうちに, ええとても, うーんと高い, そのーつ ...):
     /// only dropped when followed by a boundary.
     private static let boundaryFiller =

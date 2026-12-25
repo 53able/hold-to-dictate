@@ -1103,6 +1103,15 @@ final class MinutesCoordinatorTests: XCTestCase {
             ("来週は、あのー、金曜日です。", "来週は、金曜日です。"),
             ("えーと。", ""),
             ("えっと", ""),
+            // A sentence that was only fillers leaves no mark behind in a longer text.
+            ("うーん。そうですね。", "そうですね。"),
+            ("はい。えーと。次の議題です。", "はい。次の議題です。"),
+            ("えーと？来週ですか。", "来週ですか。"),
+            ("終わりました。えーと、あのー。", "終わりました。"),
+            // The end of a longer word is not a filler.
+            ("へえーと感心しました", "へえーと感心しました"),
+            ("へえっと思いました", "へえっと思いました"),
+            ("ううーん、違います", "ううーん、違います"),
             // Short replies and words that only start like a filler stay.
             ("あ。", "あ。"),
             ("はい。", "はい。"),
@@ -1128,6 +1137,9 @@ final class MinutesCoordinatorTests: XCTestCase {
         let texts = ["えーと、会議を始めます。", "えーと。", "次の議題です。"]
         let withoutFillers = try await editorText(texts, transform: cleaned)
         XCTAssertEqual(withoutFillers, "会議を始めます。\n\n次の議題です。")
+        // Rules do not break the line after 「えーと。」, so the whole result reaches the transform at once.
+        let joined = try await editorText(["終わりました。えーと。次の議題です。", "以上です。", "はい。"], transform: cleaned)
+        XCTAssertEqual(joined, "終わりました。\n次の議題です。\n以上です。\n\nはい。")
         let withFillers = try await editorText(texts, transform: verbatim)
         XCTAssertEqual(withFillers, "えーと、会議を始めます。\nえーと。\n次の議題です。")
     }
