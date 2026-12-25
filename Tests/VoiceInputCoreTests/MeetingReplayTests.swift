@@ -55,6 +55,71 @@ final class MeetingReplayTests: XCTestCase {
         case extend, expire
     }
 
+    /// Text of every final recognition result, whether or not it reaches the sentence judge.
+    private final class RecognitionLog: @unchecked Sendable {
+        private let lock = NSLock()
+        private var texts: [String] = []
+
+        func record(_ pieces: [MinutesConfirmation.Piece]) {
+            lock.lock(); defer { lock.unlock() }
+            texts += pieces.map(\.text)
+        }
+
+        var multipleSentencePieces: Int {
+            lock.lock(); defer { lock.unlock() }
+            return texts.filter { $0.filter("。？！?!".contains).count >= 2 }.count
+        }
+    }
+
+    private class LoggedTranscriber: MinutesTimedTranscriber, @unchecked Sendable {
+        let base: any MinutesTimedTranscriber
+        let log: RecognitionLog
+
+        init(_ base: any MinutesTimedTranscriber, log: RecognitionLog) {
+            self.base = base
+            self.log = log
+        }
+
+        func prepare() async throws { try await base.prepare() }
+
+        func transcribe(_ clip: AudioClip, language: String?) async throws -> String {
+            try await base.transcribe(clip, language: language)
+        }
+
+        func transcribeTimed(_ clip: AudioClip, language: String?) async throws -> [MinutesConfirmation.Piece] {
+            let pieces = try await base.transcribeTimed(clip, language: language)
+            log.record(pieces)
+            return pieces
+        }
+
+        func transcribeAligned(_ clip: AudioClip, language: String?) async throws -> MinutesTimedResult {
+            let result = try await base.transcribeAligned(clip, language: language)
+            log.record(result.pieces)
+            return result
+        }
+    }
+
+    private final class LoggedStreamingTranscriber: LoggedTranscriber, MinutesStreamingTranscriber, @unchecked Sendable {
+        let streaming: any MinutesStreamingTranscriber
+
+        init(_ base: any MinutesTimedTranscriber, streaming: any MinutesStreamingTranscriber, log: RecognitionLog) {
+            self.streaming = streaming
+            super.init(base, log: log)
+        }
+
+        var needsQuietRotation: Bool { streaming.needsQuietRotation }
+
+        func transcribeMinutes(
+            _ input: AsyncStream<AudioClip>, language: String?,
+            onUpdate: @escaping @MainActor @Sendable (MinutesStreamingUpdate) -> Void
+        ) async throws {
+            try await streaming.transcribeMinutes(input, language: language) { [log] update in
+                if update.isPhraseFinal, let piece = update.piece { log.record([piece]) }
+                onUpdate(update)
+            }
+        }
+    }
+
     @MainActor
     private final class JudgmentDiagnostics {
         let judge = MinutesJudge()
@@ -65,12 +130,6 @@ final class MeetingReplayTests: XCTestCase {
         private var maximumCandidateBytes = 0
         private var maximumPreviousBytes = 0
         private var maximumPieces = 0
-        private var stablePieces: [Int: String] = [:]
-
-        /// Recognition results that hold two or more sentences, which no boundary can separate.
-        var multipleSentencePieces: Int {
-            stablePieces.values.filter { $0.filter("。？！?!".contains).count >= 2 }.count
-        }
 
         func decide(_ request: MinutesConfirmation.Request) async throws -> MinutesConfirmation.Decision {
             let candidateBytes = request.pieces.reduce(0) { $0 + $1.text.utf8.count }
@@ -78,9 +137,6 @@ final class MeetingReplayTests: XCTestCase {
             maximumCandidateBytes = max(maximumCandidateBytes, candidateBytes)
             maximumPreviousBytes = max(maximumPreviousBytes, previousBytes)
             maximumPieces = max(maximumPieces, request.pieces.count)
-            for piece in request.pieces.prefix(request.stableCount) {
-                stablePieces[piece.audioRange.lowerBound] = piece.text
-            }
             let start = ContinuousClock.now
             startedAt = start
             var outcome = "unknownError"
@@ -401,6 +457,13 @@ final class MeetingReplayTests: XCTestCase {
         guard durationAction == nil || file.length > Int64(stopSeconds * samplesPerSecond) else {
             throw ReplayError.durationFixtureTooShort
         }
+        let recognized = RecognitionLog()
+        let logged: any MinutesTimedTranscriber
+        if let streaming = asr as? any MinutesStreamingTranscriber {
+            logged = LoggedStreamingTranscriber(asr, streaming: streaming, log: recognized)
+        } else {
+            logged = LoggedTranscriber(asr, log: recognized)
+        }
         let judgments = JudgmentDiagnostics()
         let judge: MinutesCoordinator.Judge = { request in try await judgments.decide(request) }
         let capture = TestCapture()
@@ -444,7 +507,7 @@ final class MeetingReplayTests: XCTestCase {
             previousConfirmedCount = state.pendingCount
         }
         let editor = environment["HTD_MEETING_EDITOR"] == "1" ? ReplayEditor() : nil
-        try coordinator.start(destination: editor, mode: mode, transcriber: asr, language: "ja")
+        try coordinator.start(destination: editor, mode: mode, transcriber: logged, language: "ja")
         editor?.start = coordinator.snapshot.startedAt
         qualityObservations?.recordingStart = coordinator.snapshot.startedAt
         defer { coordinator.stop() }
@@ -504,9 +567,13 @@ final class MeetingReplayTests: XCTestCase {
               "max seconds of accepted audio without confirmation",
               Double(maxSamplesWithoutConfirmation) / Double(samplesPerSecond))
         let minutes = coordinator.confirmedMinutes ?? ""
+        let lines = minutes.split(separator: "\n").map(String.init)
         print("meeting layout", "newlines", minutes.filter { $0 == "\n" }.count,
               "blank lines", minutes.components(separatedBy: "\n\n").count - 1,
-              "pieces with multiple sentences", judgments.multipleSentencePieces)
+              "pieces with multiple sentences", recognized.multipleSentencePieces,
+              "longest line", lines.map(\.count).max() ?? 0,
+              "lines with multiple sentences", lines.filter { SentenceEnding.split($0).count >= 2 }.count,
+              "lines of 3 characters or fewer", lines.filter { $0.count <= 3 }.count)
         if mode == .contextual { judgments.report() }
         if quality30 || churn5 {
             qualityObservations?.reportAndCheck(churn: churn5)

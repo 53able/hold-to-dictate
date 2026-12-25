@@ -322,4 +322,43 @@ final class MinutesConfirmationTests: XCTestCase {
         confirmation.retryJudgment()
         XCTAssertEqual(confirmation.beginJudgment()?.revision, 0)
     }
+
+    func testContextualModeBreaksLinesInsideOneRecognitionResult() throws {
+        let first = Confirmation.Piece(audioRange: 0..<16_000, text: "会議を始めます。資料を共有します。")
+        let second = Confirmation.Piece(audioRange: 16_000..<32_000, text: "次の議題です。以上です。")
+        var confirmation = Confirmation(mode: .contextual)
+        var output: [String] = []
+        let enqueue: (String, Range<Int>) -> Bool = { text, _ in output.append(text); return true }
+        confirmation.replaceCandidate([first], stableCount: 1, revision: 1)
+        XCTAssertTrue(confirmation.publishStableSpeech(enqueue: enqueue))
+        confirmation.replaceCandidate([first, second], stableCount: 2, revision: 2)
+        XCTAssertTrue(confirmation.publishStableSpeech(enqueue: enqueue))
+        XCTAssertEqual(output, ["会議を始めます。\n資料を共有します。", "\n次の議題です。\n以上です。"])
+        // The judge still sees what the recognizer returned.
+        XCTAssertEqual(try XCTUnwrap(confirmation.beginJudgment()).pieces, [first, second])
+    }
+
+    func testSilenceModeKeepsOneRecognitionResultOnOneLine() {
+        var confirmation = Confirmation(mode: .silence(.init()))
+        var output: [String] = []
+        let piece = Confirmation.Piece(audioRange: 0..<16_000, text: "会議を始めます。資料を共有します。")
+        confirmation.replaceCandidate([piece], stableCount: 1, revision: 1)
+        XCTAssertEqual(confirmation.confirmSilence(through: 16_000, final: true) { text, _ in
+            output.append(text); return true
+        }, 1)
+        XCTAssertEqual(output, [piece.text])
+    }
+
+    func testTextAtTheDraftByteLimitIsStillSentAfterSplitting() {
+        let text = "始めます。続けます。"
+        let piece = Confirmation.Piece(audioRange: 0..<16_000, text: text)
+        var confirmation = Confirmation(mode: .contextual, draftByteLimit: text.utf8.count)
+        var session = MinutesSession()
+        XCTAssertEqual(confirmation.replaceCandidate([piece], stableCount: 1, revision: 1), .accepted)
+        XCTAssertTrue(confirmation.publishStableSpeech { text, range in
+            if case .queued = session.confirm(text, audioRange: range) { return true }
+            return false
+        })
+        XCTAssertEqual(session.pending.map(\.text), ["始めます。\n続けます。"])
+    }
 }

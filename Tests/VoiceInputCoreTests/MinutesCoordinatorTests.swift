@@ -938,10 +938,11 @@ final class MinutesCoordinatorTests: XCTestCase {
 
     /// Sends three phrases with a long pause before the last, judged by the shipping rules.
     /// Every sentence here ends clearly, so the on-device model is never asked.
-    private func editorText(_ texts: [String], correct: @escaping (String) -> String = { $0 }) async throws -> String {
+    private func editorText(_ texts: [String], correct: @escaping (String) -> String = { $0 },
+                            judge: MinutesCoordinator.Judge? = nil) async throws -> String {
         let input = TestCapture()
         let recognition = ControlledStreamingRecognition()
-        let judge = MinutesJudge()
+        let shipping = MinutesJudge()
         var instant = ContinuousClock.now
         var sent = ""
         let editor = MinutesDestination(displayName: "Code", selection: { NSRange(location: 0, length: 0) },
@@ -953,7 +954,7 @@ final class MinutesCoordinatorTests: XCTestCase {
         })
         let coordinator = MinutesCoordinator(
             protection: MinutesProtection(notifications: NotificationCenter(), permitsSleepOnly: true),
-            recorder: input, judge: { try await judge.decide($0) }, now: { instant }, correct: correct)
+            recorder: input, judge: judge ?? { try await shipping.decide($0) }, now: { instant }, correct: correct)
         try coordinator.start(destination: editor, mode: .contextual, transcriber: recognition, language: "ja")
         input.addVoice()
         coordinator.update()
@@ -992,6 +993,40 @@ final class MinutesCoordinatorTests: XCTestCase {
         XCTAssertEqual(corrected, "スカイダイブを始めます。\nえっとです。\n\n次はスカイダイブです。")
         let unchanged = try await editorText(texts) { CorrectionRules.apply($0, entries: []) }
         XCTAssertEqual(unchanged, "スカイタイムを始めます。\nえっとです。\n\n次はスカイタイムです。")
+    }
+
+    func testDictionaryAppliesToTextThatWasSplitIntoLines() async throws {
+        // An entry that spans a sentence mark no longer matches once the line is broken there.
+        let entries = [DictionaryEntry(wrong: "スカイタイム", right: "スカイダイブ"),
+                       DictionaryEntry(wrong: "ます。予定", right: "ます。本日の予定")]
+        let texts = ["スカイタイムを始めます。予定はスカイタイムです。", "次の議題です。", "以上です。"]
+        let text = try await editorText(texts) { CorrectionRules.apply($0, entries: entries) }
+        XCTAssertEqual(text, "スカイダイブを始めます。\n予定はスカイダイブです。\n次の議題です。\n\n以上です。")
+    }
+
+    func testDictionaryBlankingOneSentenceLeavesNoEmptyLine() async throws {
+        let entries = [DictionaryEntry(wrong: "えっとです。", right: " ")]
+        // The blanked sentence sits in the middle, at the end and at the start of what is sent.
+        let cases = [(["始めます。えっとです。次に進みます。", "次の議題です。", "以上です。"],
+                      "始めます。\n次に進みます。\n次の議題です。\n\n以上です。"),
+                     (["始めます。えっとです。", "次に進みます。", "以上です。"],
+                      "始めます。\n次に進みます。\n\n以上です。"),
+                     (["えっとです。次に進みます。", "次の議題です。", "以上です。"],
+                      "次に進みます。\n次の議題です。\n\n以上です。"),
+                     (["えっとです。えっとです。次に進みます。", "次の議題です。", "以上です。"],
+                      "次に進みます。\n次の議題です。\n\n以上です。")]
+        for (texts, expected) in cases {
+            let text = try await editorText(texts) { CorrectionRules.apply($0, entries: entries) }
+            XCTAssertEqual(text, expected)
+        }
+    }
+
+    func testDictionaryBlankingTheFirstSentenceKeepsTheWordsApart() async throws {
+        let entries = [DictionaryEntry(wrong: "OKです。", right: " ")]
+        let text = try await editorText(["we use the API", "OKです。PDFを共有します。", "以上です。"],
+                                        correct: { CorrectionRules.apply($0, entries: entries) },
+                                        judge: { _ in .wait })
+        XCTAssertEqual(text, "we use the API PDFを共有します。\n\n以上です。")
     }
 
     func testLockAfterStopKeepsLateFinalSpeechOutOfTheEditor() async throws {

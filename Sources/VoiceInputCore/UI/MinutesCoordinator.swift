@@ -202,8 +202,20 @@ public final class MinutesCoordinator {
             policy = MinutesStopPolicy(startedAt: now, monitorInactivityFromStart: false)
         }
 
+        /// A replacement can blank one sentence of a split result. Its line is dropped.
+        private func correctedDroppingBlankLines(_ text: String) -> String {
+            let leadingBlankLine = "^(?:[ \t　]+\n)+"
+            let replaced = correct(text)
+            let cleaned = replaced.replacingOccurrences(
+                of: "\n[ \t　]+(?=\n|\\z)|" + leadingBlankLine, with: "", options: .regularExpression)
+            // A leading blank line also holds the space that keeps two ASCII words apart.
+            let lostSeparator = text.hasPrefix(" ")
+                && replaced.range(of: leadingBlankLine, options: .regularExpression) != nil
+            return lostSeparator ? " " + cleaned : cleaned
+        }
+
         func enqueue(_ text: String, range: Range<Int>) -> Bool {
-            let corrected = correct(text)
+            let corrected = correctedDroppingBlankLines(text)
             // The session rejects blank text, which would stop the recording.
             let isBlank = corrected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             guard case .queued = session.confirm(isBlank ? text : corrected, audioRange: range) else { return false }
