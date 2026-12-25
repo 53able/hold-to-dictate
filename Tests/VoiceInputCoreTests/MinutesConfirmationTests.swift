@@ -54,7 +54,8 @@ final class MinutesConfirmationTests: XCTestCase {
              "会議を始めます。\n資料を共有します。\n日程については"),
             (["賛成します。", "という意見も"], "賛成します。という意見も"),
             (["昨日話した", "内容は"], "昨日話した内容は"),
-            (["VS", "Code"], "VS Code")
+            (["VS", "Code"], "VS Code"),
+            (["会議を始めます。", "ところで、次の議題は"], "会議を始めます。\nところで、次の議題は")
         ]
         for (texts, expected) in cases {
             let pieces = texts.enumerated().map { index, text in
@@ -78,6 +79,21 @@ final class MinutesConfirmationTests: XCTestCase {
         silence.replaceCandidate(pieces, stableCount: 2, revision: 1)
         silence.confirmSilence(through: 20, final: true, enqueue: enqueue)
         XCTAssertEqual(output, ["会議を始めます。\n資料を共有します。", "会議を始めます。資料を共有します。"])
+    }
+
+    func testModelParagraphSurvivesWithoutALongPause() throws {
+        let pieces = [Confirmation.Piece(audioRange: 0..<10, text: "会議を始めます。"),
+                      Confirmation.Piece(audioRange: 10..<20, text: "次の議題です。")]
+        var confirmation = Confirmation(mode: .contextual)
+        var output: [String] = []
+        let enqueue: (String, Range<Int>) -> Bool = { text, _ in output.append(text); return true }
+        confirmation.replaceCandidate([pieces[0]], stableCount: 1, revision: 1)
+        confirmation.resolve(try XCTUnwrap(confirmation.beginJudgment()),
+                             decision: .confirm(pieceCount: 1, leadingBreak: .line), enqueue: enqueue)
+        confirmation.replaceCandidate([pieces[1]], stableCount: 1, revision: 2)
+        confirmation.resolve(try XCTUnwrap(confirmation.beginJudgment()),
+                             decision: .confirm(pieceCount: 1, leadingBreak: .paragraph), enqueue: enqueue)
+        XCTAssertEqual(output, ["会議を始めます。", "\n\n次の議題です。"])
     }
 
     func testLongPauseAfterClearEndingStartsParagraphWhetherOrNotItWasConfirmed() throws {

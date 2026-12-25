@@ -13,6 +13,8 @@ package enum SentenceEnding {
         guard text.range(of: polite, options: .regularExpression) != nil
                 || (text.last.map("。？！?!".contains) == true && hasTerminalEnding(text)) else { return false }
         guard let next = next?.trimmingCharacters(in: .whitespacesAndNewlines) else { return true }
+        // These start a new sentence although their first letters look like a particle.
+        if ["ところで", "とりあえず", "とにかく", "かしこまり", "がんば"].contains(where: next.hasPrefix) { return true }
         // A quotation or conjunction can still attach to the sentence.
         if stem.hasSuffix("か") && next.hasPrefix("どうか") { return false }
         return !["と", "って", "か", "けど", "けれど", "が", "ので"].contains(where: next.hasPrefix)
