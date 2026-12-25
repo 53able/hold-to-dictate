@@ -49,13 +49,14 @@ public struct MinutesConfirmation: Sendable {
     }
 
     public enum Break: String, Sendable {
+        case sameLine = ""
         case line = "\n"
         case paragraph = "\n\n"
     }
 
     public enum Decision: Sendable {
         case wait
-        case confirm(pieceCount: Int, leadingBreak: Break)
+        case confirm(pieceCount: Int, leadingBreak: Break, internalBreaks: [Break]? = nil)
     }
 
     public struct Request: Sendable {
@@ -108,9 +109,7 @@ public struct MinutesConfirmation: Sendable {
     private var revision: Int?
     private var pieces: [Piece] = []
     private var stableCount = 0
-    /// The sentence boundary can lag the text already sent to a live editor.
     package private(set) var confirmedThrough: Int?
-    private var publishedCount = 0
     private var unrecognizedAudio: [Range<Int>] = []
     private var previousText: String?
     private let draftByteLimit: Int
@@ -121,11 +120,17 @@ public struct MinutesConfirmation: Sendable {
     }
 
     package var replayInvalidation: ReplayInvalidation? { inference?.replayInvalidation }
+
+    package func canRetry(_ request: Request) -> Bool {
+        guard let inference, inference.request.id == request.id else { return false }
+        return !inference.decisionInvalidated && request.stableCount <= inference.unchangedStableCount
+    }
+
     package func replayInvalidation(for decision: Decision) -> ReplayInvalidation? {
         guard let inference else { return nil }
         if let reason = inference.replayInvalidation { return reason }
         if inference.decisionInvalidated { return .other }
-        if case let .confirm(count, _) = decision,
+        if case let .confirm(count, _, _) = decision,
            count > inference.unchangedStableCount, count <= inference.request.stableCount {
             return .stableCountReduction
         }
@@ -138,7 +143,14 @@ public struct MinutesConfirmation: Sendable {
     }
 
     public var draft: String? {
-        pieces.count == publishedCount ? nil : TranscriptJoiner.join(pieces.dropFirst(publishedCount).map(\.text))
+        pieces.isEmpty ? nil : TranscriptJoiner.join(pieces.map(\.text))
+    }
+
+    package var stableHead: Piece? { stableCount > 0 ? pieces.first : nil }
+
+    /// Sentence candidates for formatting. Timing and confirmation still belong to entire pieces.
+    package static func layoutUnits(of text: String) -> [String] {
+        SentenceEnding.split(text, includeUncertainEndings: true)
     }
 
     /// Starting a different policy invalidates the decision immediately.
@@ -189,9 +201,6 @@ public struct MinutesConfirmation: Sendable {
 
         let updated = snapshot.dropFirst(confirmedCount)
         let updatedStableCount = max(0, stableCount - confirmedCount)
-        // An editor can only append. Never rewrite a published recognition result.
-        guard updatedStableCount >= publishedCount,
-              updated.starts(with: pieces.prefix(publishedCount)) else { return .invalid }
         if replayCandidateDiagnostics != nil {
             // Previous confirmed text can change only on commit; commit clears the
             // wait continuity below. Piece equality compares ranges and exact UTF-8.
@@ -225,10 +234,7 @@ public struct MinutesConfirmation: Sendable {
     /// prefix can be confirmed. Updates received in flight replace the pending
     /// snapshot and do not spawn additional requests.
     public mutating func beginJudgment() -> Request? {
-        // Once all stable speech is visible, only new stable words or an
-        // explicit retry warrant another boundary decision.
         guard mode == .contextual, inference == nil, stableCount > 0,
-              publishedCount < stableCount || lastJudgedRevision == nil,
               let revision, revision != lastJudgedRevision else { return nil }
 
         let request = Request(revision: revision, pieces: pieces, stableCount: stableCount,
@@ -256,10 +262,15 @@ public struct MinutesConfirmation: Sendable {
                 replayCandidateDiagnostics?.waitUnchanged = true
             }
             return .waiting
-        case let .confirm(pieceCount, leadingBreak):
+        case let .confirm(pieceCount, leadingBreak, internalBreaks):
             replayCandidateDiagnostics?.waitUnchanged = false
             guard pieceCount > 0, pieceCount <= current.unchangedStableCount else { return .stale }
-            guard queuePrefix(pieceCount, leadingBreak: leadingBreak, enqueue: enqueue) else {
+            if let internalBreaks {
+                let unitCount = pieces.prefix(pieceCount).reduce(0) { $0 + Self.layoutUnits(of: $1.text).count }
+                guard internalBreaks.count == unitCount - 1 else { return .stale }
+            }
+            guard queuePrefix(pieceCount, leadingBreak: leadingBreak, internalBreaks: internalBreaks,
+                              enqueue: enqueue) else {
                 return .queueRejected
             }
             // Once the context changes, any stable suffix may be evaluated.
@@ -342,78 +353,79 @@ public struct MinutesConfirmation: Sendable {
         return queued
     }
 
-    /// Sustained silence ends an utterance that the contextual judgment left
-    /// waiting. Returns nil when there is nothing to confirm, or whether the
-    /// caller accepted the text.
-    public mutating func confirmAfterSilence(enqueue: (String, Range<Int>) -> Bool) -> Bool? {
-        guard mode == .contextual, inference == nil, stableCount > 0 else { return nil }
-        guard queuePrefix(stableCount, leadingBreak: .line, enqueue: enqueue) else { return false }
+    /// Drain stable speech using punctuation and pause rules when no model
+    /// decision can be applied. Invalidate any in-flight request first.
+    package mutating func confirmByRules(usePauseRules: Bool = true, enqueue: (String, Range<Int>) -> Bool) -> Bool? {
+        guard mode == .contextual, stableCount > 0 else { return nil }
+        inference = nil
+        guard queuePrefix(stableCount, leadingBreak: .line, usePauseRules: usePauseRules, enqueue: enqueue)
+        else { return false }
         lastJudgedRevision = nil
         replayCandidateDiagnostics?.requestUnchanged = false
         replayCandidateDiagnostics?.waitUnchanged = false
         return true
     }
 
-    /// Stream immutable speech while keeping it as context for the sentence judge.
-    /// A later decision can start a new line, but cannot resend or edit that speech.
-    package mutating func publishStableSpeech(enqueue: (String, Range<Int>) -> Bool) -> Bool {
-        guard mode == .contextual, publishedCount < stableCount else { return true }
-        guard publish(through: stableCount, leadingBreak: .line, enqueue: enqueue) else { return false }
-        lastJudgedRevision = nil
-        return true
-    }
+    private func formatPrefix(
+        _ count: Int, leadingBreak: Break?, internalBreaks: [Break]?, usePauseRules: Bool
+    ) -> String {
+        let prefix = pieces.prefix(count)
+        if let internalBreaks {
+            let units = prefix.flatMap { Self.layoutUnits(of: $0.text) }
+            var text = previousText.map { separator(leadingBreak, after: $0, before: units[0]) } ?? ""
+            text += units[0]
+            for (offset, boundary) in internalBreaks.enumerated() {
+                text += separator(boundary, after: units[offset], before: units[offset + 1])
+                text += units[offset + 1]
+            }
+            return text
+        }
 
-    private mutating func publish(
-        through count: Int, leadingBreak: Break?, enqueue: (String, Range<Int>) -> Bool
-    ) -> Bool {
-        guard count > publishedCount else { return true }
-        let range = pieces[publishedCount].audioRange.lowerBound..<pieces[count - 1].audioRange.upperBound
         var text = ""
-        if publishedCount == 0, let confirmedThrough {
-            let startsParagraph = previousText.map {
-                sentenceBreak(after: $0, endingAt: confirmedThrough, before: pieces[0])
-            } == .paragraph
-            text = (startsParagraph ? .paragraph : leadingBreak)?.rawValue ?? ""
+        if let confirmedThrough, let previousText {
+            let ruleBreak = usePauseRules
+                ? sentenceBreak(after: previousText, endingAt: confirmedThrough, before: pieces[0], usePauseRules: true)
+                : nil
+            let boundary = ruleBreak == .paragraph ? ruleBreak : leadingBreak
+            text = separator(boundary, after: previousText, before: pieces[0].text)
         }
-        for index in publishedCount..<count {
-            if index > 0 { text += separator(before: index) }
-            text += lines(of: pieces[index].text)
+        for index in prefix.indices {
+            if index > 0 {
+                let previous = pieces[index - 1]
+                let next = pieces[index]
+                let boundary = sentenceBreak(after: previous.text, endingAt: previous.audioRange.upperBound,
+                                             before: next, usePauseRules: usePauseRules)
+                text += separator(boundary ?? .sameLine, after: previous.text, before: next.text)
+            }
+            let content = pieces[index].text
+            text += mode == .contextual ? SentenceEnding.split(content).joined(separator: "\n")
+                : content.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        guard enqueue(text, range) else { return false }
-        publishedCount = count
-        return true
+        return text
     }
 
-    /// One recognition result can hold several sentences. Its sentences carry no
-    /// timing, so they get a line break but never a paragraph.
-    private func lines(of text: String) -> String {
-        guard mode == .contextual else { return text.trimmingCharacters(in: .whitespacesAndNewlines) }
-        return SentenceEnding.split(text).joined(separator: Break.line.rawValue)
+    private func separator(_ boundary: Break?, after previous: String, before next: String) -> String {
+        guard boundary == .sameLine else { return boundary?.rawValue ?? "" }
+        return TranscriptJoiner.separator(after: previous.trimmingCharacters(in: .whitespacesAndNewlines),
+                                          before: next.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
-    private func separator(before index: Int) -> String {
-        let previous = pieces[index - 1]
-        if let sentenceBreak = sentenceBreak(after: previous.text, endingAt: previous.audioRange.upperBound,
-                                             before: pieces[index]) { return sentenceBreak.rawValue }
-        return TranscriptJoiner.separator(after: previous.text.trimmingCharacters(in: .whitespacesAndNewlines),
-                                          before: pieces[index].text.trimmingCharacters(in: .whitespacesAndNewlines))
-    }
-
-    /// The break after an unambiguous sentence ending, or nil when only a judgment can tell.
-    private func sentenceBreak(after text: String, endingAt end: Int, before next: Piece) -> Break? {
+    private func sentenceBreak(after text: String, endingAt end: Int, before next: Piece,
+                               usePauseRules: Bool) -> Break? {
         guard mode == .contextual, SentenceEnding.isClear(text, before: next.text) else { return nil }
-        return hasQuiet(from: end, through: next.audioRange.lowerBound, minimum: Self.paragraphSilence)
+        return usePauseRules && hasQuiet(from: end, through: next.audioRange.lowerBound, minimum: Self.paragraphSilence)
             ? .paragraph : .line
     }
 
     private mutating func queuePrefix(
-        _ count: Int, leadingBreak: Break?, enqueue: (String, Range<Int>) -> Bool
+        _ count: Int, leadingBreak: Break?, internalBreaks: [Break]? = nil,
+        usePauseRules: Bool = false, enqueue: (String, Range<Int>) -> Bool
     ) -> Bool {
-        guard publish(through: count, leadingBreak: leadingBreak, enqueue: enqueue) else { return false }
-        let text = TranscriptJoiner.join(pieces.prefix(count).map(\.text))
         let end = pieces[count - 1].audioRange.upperBound
-        publishedCount -= count
-        previousText = String(text.suffix(200))
+        let text = formatPrefix(count, leadingBreak: leadingBreak, internalBreaks: internalBreaks,
+                                usePauseRules: usePauseRules)
+        guard enqueue(text, pieces[0].audioRange.lowerBound..<end) else { return false }
+        previousText = String(((previousText ?? "") + text).suffix(200))
         pieces.removeFirst(count)
         stableCount -= count
         confirmedThrough = end

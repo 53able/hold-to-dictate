@@ -5,23 +5,24 @@ import DictationCore
 final class MinutesJudgeTests: XCTestCase {
     func testExplicitWaitCannotCommitEvenWithConflictingPrefix() throws {
         guard case .wait = try MinutesJudge.decision(disposition: .waitForContinuation, prefixCount: 2,
-                                                    startsParagraph: true, stableCount: 3) else {
+                                                    breaks: [.paragraph, .sameLine], unitCounts: [1, 1, 1], stableCount: 3) else {
             return XCTFail("A wait disposition must never confirm")
         }
     }
 
     func testDecisionCanSelectOnlyStablePrefixAndSeparator() throws {
-        guard case let .confirm(count, leadingBreak) =
+        guard case let .confirm(count, leadingBreak, internalBreaks) =
             try MinutesJudge.decision(disposition: .commitCompleteUtterance, prefixCount: 2,
-                                      startsParagraph: true, stableCount: 3) else {
+                                      breaks: [.paragraph, .sameLine], unitCounts: [1, 1, 1], stableCount: 3) else {
             return XCTFail("Expected confirmation of two pieces")
         }
         XCTAssertEqual(count, 2)
         XCTAssertEqual(leadingBreak.rawValue, "\n\n")
+        XCTAssertEqual(internalBreaks, [.sameLine])
 
         for invalid in [-1, 0, 4] {
             XCTAssertThrowsError(try MinutesJudge.decision(disposition: .commitCompleteUtterance, prefixCount: invalid,
-                                                           startsParagraph: false, stableCount: 3)) {
+                                                           breaks: [.line], unitCounts: [1, 1, 1], stableCount: 3)) {
                 XCTAssertEqual($0 as? MinutesJudge.Failure, .invalidDecision)
             }
         }
@@ -31,7 +32,7 @@ final class MinutesJudgeTests: XCTestCase {
         let input = try MinutesJudge.prepareInput(previousText: nil, pieces: ["完結した文。", "後続の文", tail],
                                                   stableCount: 3)
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: input.data) as? [String: Any])
-        XCTAssertEqual(object["pieces"] as? [String], ["完結した文。", "後続の文"])
+        XCTAssertEqual(object["pieces"] as? [[String]], [["完結した文。"], ["後続の文"]])
         XCTAssertEqual(object["omittedTail"] as? Bool, true)
         XCTAssertEqual(input.confirmableCount, 1)
         XCTAssertThrowsError(try MinutesJudge.prepareInput(previousText: nil, pieces: ["続きを", tail], stableCount: 2)) {
@@ -44,38 +45,23 @@ final class MinutesJudgeTests: XCTestCase {
         XCTAssertNotEqual(MinutesJudge.endingHint("確認できますが、"), MinutesJudge.endingHint("確認できます"))
     }
 
-    func testOnlyUnambiguousEndingsSkipTheModel() {
-        let cases: [(pieces: [String], stable: Int, expected: Int?)] = [
-            (["会議を始めます。"], 1, 1),
-            (["質問はありますか"], 1, 1),
-            (["決算は黒字だった。"], 1, 1),
-            (["そろそろ始めましょうか"], 1, 1),
-            (["来週対応しますね。"], 1, 1),
-            (["会議を始めます。", "議題は三つあります。", "最初に"], 3, 2),
-            // Tentative text is context only.
-            (["会議を始めます。", "議題は三つあります。"], 1, 1),
-            (["議題は"], 1, nil),
-            // Plain forms without punctuation may modify the next noun.
-            (["昨日話した"], 1, nil),
-            (["まずですね"], 1, nil),
-            (["まずですね。"], 1, nil),
-            (["予算についてですね。"], 1, nil),
-            (["追加費用がかかるなら"], 1, nil),
-            // The next words quote or continue the sentence.
-            (["この案に賛成します。", "という意見もありましたが"], 1, nil),
-            (["今月中に提出できます。", "かどうか確認してください"], 1, nil),
-            (["今月中に提出できますか", "どうか確認してください"], 1, nil),
-            (["今月中に提出できますか？", "どうか確認してください"], 1, nil),
-            (["今月中に提出できますか？", "次の議題です"], 1, 1),
-            (["対応します", "が時間がかかります"], 1, nil),
-            (["対応します", "が、時間がかかります"], 1, nil),
-            (["対応します", "が"], 1, nil),
-            (["会議を始めます。", "この案に賛成します。", "という意見も"], 2, 1),
-            ([], 0, nil)
-        ]
-        for (pieces, stable, expected) in cases {
-            XCTAssertEqual(MinutesJudge.clearlyEndedCount(pieces, stableCount: stable), expected, "\(pieces)")
-        }
+    func testClearPrefixUsesTheWholeSentenceAndExcludesUnstableSpeech() throws {
+        let complete = try MinutesJudge.prepareInput(previousText: nil,
+            pieces: ["日程は", "明日です", "次の議題です。"], stableCount: 2)
+        XCTAssertEqual(complete.clearPrefixCount, 2)
+        let unfinished = try MinutesJudge.prepareInput(previousText: nil,
+            pieces: ["日程は", "明日です"], stableCount: 1)
+        XCTAssertEqual(unfinished.clearPrefixCount, 0)
+    }
+
+    func testPromptKeepsSentenceCandidatesWithinTheirRecognitionPiece() throws {
+        let input = try MinutesJudge.prepareInput(previousText: "始めます。", pieces: ["あ。今週の予定です。", "次の報告"],
+                                                  stableCount: 1)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: input.data) as? [String: Any])
+        XCTAssertEqual(object["pieces"] as? [[String]], [["あ。", "今週の予定です。"], ["次の報告"]])
+        XCTAssertEqual(input.confirmableCount, 1)
+        XCTAssertThrowsError(try MinutesJudge.decision(disposition: .commitCompleteUtterance, prefixCount: 1,
+                                                       breaks: [.line], unitCounts: [2], stableCount: 1))
     }
 
     func testClearEndingIsConfirmedWithoutTheModel() async throws {
@@ -85,7 +71,7 @@ final class MinutesJudgeTests: XCTestCase {
             .init(audioRange: 16_000..<32_000, text: "最初に")
         ], stableCount: 1, revision: 1), .accepted)
         let request = try XCTUnwrap(confirmation.beginJudgment())
-        guard case .confirm(1, .line) = try await MinutesJudge().decide(request) else {
+        guard case .confirm(1, .line, _) = try await MinutesJudge().decide(request) else {
             return XCTFail("A clear ending must be confirmed")
         }
     }
@@ -93,6 +79,38 @@ final class MinutesJudgeTests: XCTestCase {
 
 @MainActor
 final class JapaneseMinutesEvaluationTests: XCTestCase {
+    func testContextualLayoutOnDevice() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["HTD_JAPANESE_LAYOUT_EVAL"] == "1")
+        let judge = MinutesJudge()
+        try XCTSkipUnless(judge.isAvailable)
+
+        let cases: [(previous: String?, phrase: String, expected: String)] = [
+            ("来週のリリースは金曜日を予定しています。", "配布手順は前回と同じです。", "\n配布手順は前回と同じです。"),
+            ("配布手順は前回と同じです。", "次に予算について共有します。", "\n\n次に予算について共有します。"),
+            (nil, "あ。よろしくお願いします。", "あ。よろしくお願いします。"),
+            ("申請は今日までですか。", "はい。", "\nはい。")
+        ]
+        for example in cases {
+            var confirmation = MinutesConfirmation(mode: .contextual)
+            if let previous = example.previous {
+                confirmation.replaceCandidate([.init(audioRange: 0..<16_000, text: previous)],
+                                              stableCount: 1, revision: 1)
+                let request = try XCTUnwrap(confirmation.beginJudgment())
+                confirmation.resolve(request, decision: .confirm(pieceCount: 1, leadingBreak: .line)) { _, _ in true }
+            }
+            confirmation.replaceCandidate([.init(audioRange: 64_000..<80_000, text: example.phrase)],
+                                          stableCount: 1, revision: 2)
+            let request = try XCTUnwrap(confirmation.beginJudgment())
+            let decision = try await judge.decide(request)
+            var output = ""
+            XCTAssertEqual(confirmation.resolve(request, decision: decision) { text, _ in
+                output = text
+                return true
+            }, .queued, example.phrase)
+            XCTAssertEqual(output, example.expected)
+        }
+    }
+
     func testSplitJapaneseBoundaries() async throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["HTD_JAPANESE_EVAL"] != nil)
         let judge = MinutesJudge()
@@ -117,7 +135,7 @@ final class JapaneseMinutesEvaluationTests: XCTestCase {
             let count: Int
             switch try await judge.decide(request) {
             case .wait: count = 0
-            case .confirm(let prefix, _): count = prefix
+            case .confirm(let prefix, _, _): count = prefix
             }
             XCTAssertEqual(count, example.2, "case \(index + 1)")
         }
@@ -208,7 +226,7 @@ final class JapaneseMinutesEvaluationTests: XCTestCase {
                 do {
                     let correct: Bool
                     switch try await judge.decide(request) {
-                    case .confirm(let n, _): correct = expected && n == 1
+                    case .confirm(let n, _, _): correct = expected && n == 1
                     case .wait: correct = !expected
                     }
                     if correct { hits[expected, default: 0] += 1 }

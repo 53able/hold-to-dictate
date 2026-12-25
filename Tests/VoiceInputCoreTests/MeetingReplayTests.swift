@@ -33,11 +33,16 @@ final class MeetingReplayTests: XCTestCase {
         let isAvailable = true
         var start: ContinuousClock.Instant?
         private(set) var received = ""
+        private(set) var firstInsert: ContinuousClock.Instant?
+        private(set) var lastInsert: ContinuousClock.Instant?
 
         func insert(_ text: String, isAuthorized: @escaping @MainActor () -> Bool) async -> MinutesDeliveryOutcome {
             guard isAuthorized(), let start else { return .deferred }
+            let at = ContinuousClock.now
+            firstInsert = firstInsert ?? at
+            lastInsert = at
             received += text
-            print("meeting editor insert", start.duration(to: .now), "chars", text.count)
+            print("meeting editor insert", start.duration(to: at), "chars", text.count)
             return .written
         }
     }
@@ -403,7 +408,7 @@ final class MeetingReplayTests: XCTestCase {
                 let predicted: Int
                 switch decision {
                 case .wait: predicted = 0
-                case .confirm(let count, _): predicted = count == pieces.count ? 1 : -1
+                case .confirm(let count, _, _): predicted = count == pieces.count ? 1 : -1
                 }
                 if predicted == label && seconds < MinutesCoordinator.judgmentTimeoutSeconds {
                     hits[label] += 1
@@ -476,7 +481,11 @@ final class MeetingReplayTests: XCTestCase {
         )
         let qualityObservations = quality30 || churn5 ? Quality30Observations() : nil
         coordinator.observesReplayCandidateChurn = churn5
-        if let qualityObservations { coordinator.onReplayEvent = qualityObservations.receive }
+        var firstStable: ContinuousClock.Instant?
+        coordinator.onReplayEvent = { event in
+            qualityObservations?.receive(event)
+            if case .stableHead(.some, let at) = event, firstStable == nil { firstStable = at }
+        }
         let samplesPerMinute = 60 * samplesPerSecond
         var nextReport = samplesPerMinute
         var firstDraft = true
@@ -550,6 +559,12 @@ final class MeetingReplayTests: XCTestCase {
                 try await Task.sleep(for: .milliseconds(100))
             }
             XCTAssertTrue(editor.received == coordinator.confirmedMinutes, "Editor and in-app text differ")
+            if let firstStable, let first = editor.firstInsert {
+                print("meeting stable to first insert", firstStable.duration(to: first))
+            }
+            if let stopped = captureStoppedAt, let last = editor.lastInsert {
+                print("meeting stop to last insert", max(.zero, stopped.duration(to: last)))
+            }
         }
         let state = coordinator.snapshot
         let recovery = coordinator.recovery()

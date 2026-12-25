@@ -101,54 +101,48 @@ final class MinutesCoordinatorTests: XCTestCase {
     }
 
     func testContextualWaitIsWrittenOnceAfterSustainedSilence() async throws {
-        struct ModelError: Error {}
-        for modelFails in [false, true] {
-            let input = TestCapture()
-            let recognition = ControlledStreamingRecognition()
-            let activity = TestVoiceActivity()
-            let start = ContinuousClock.now
-            var instant = start
-            let coordinator = MinutesCoordinator(
-                protection: MinutesProtection(notifications: NotificationCenter(), permitsSleepOnly: true),
-                recorder: input, judge: { _ in
-                    if modelFails { throw ModelError() }
-                    return .wait
-                }, now: { instant }, activityFactory: activity.make
-            )
-            try coordinator.start(mode: .contextual, transcriber: recognition, language: "ja")
-            // Room noise above the energy gate, so only the classifier can call it quiet.
-            func tick(_ index: Int, _ state: MinutesVoiceActivityUpdate.State) {
-                instant = start + .milliseconds(100 * index)
-                input.addSamples([Float](repeating: 0.004, count: 1_600))
-                coordinator.update()
-                activity.send(state, range: (index * 1_600)..<((index + 1) * 1_600))
-                coordinator.update()
-            }
-            for index in 0..<10 { tick(index, .speech) }
-            await recognition.waitUntilReceived(16_000)
-            await recognition.send("エアロビクスをやってる", range: 0..<8_000, revision: 1, final: true, through: 8_000)
-            await recognition.send("みんなで", range: 8_000..<16_000, revision: 2)
-            for index in 10..<45 { tick(index, .nonSpeech) }
-            XCTAssertNil(coordinator.confirmedMinutes, "Provisional text is still being recognized")
-
-            await recognition.send("みんなで", range: 8_000..<16_000, revision: 3, final: true, through: 16_000)
-            await eventually { coordinator.update(); return coordinator.confirmedMinutes != nil }
-            XCTAssertEqual(coordinator.confirmedMinutes, "エアロビクスをやってるみんなで")
-            XCTAssertNil(coordinator.snapshot.draft)
-            XCTAssertFalse(coordinator.snapshot.judgmentFailed)
-
-            // A new phrase waits for its own silence and starts a new line.
-            for index in 45..<50 { tick(index, .speech) }
-            await recognition.send("それで", range: 72_000..<80_000, revision: 4, final: true, through: 80_000)
-            for index in 50..<78 { tick(index, .nonSpeech) }
-            XCTAssertEqual(coordinator.snapshot.pendingCount, 1)
-            for index in 78..<81 { tick(index, .nonSpeech) }
-            await eventually { coordinator.update(); return coordinator.snapshot.pendingCount == 2 }
-            XCTAssertEqual(coordinator.confirmedMinutes, "エアロビクスをやってるみんなで\nそれで")
-            XCTAssertTrue(coordinator.snapshot.isRecording)
-            coordinator.stop()
-            await eventually { coordinator.update(); return !coordinator.snapshot.isFinishing }
+        let input = TestCapture()
+        let recognition = ControlledStreamingRecognition()
+        let activity = TestVoiceActivity()
+        let start = ContinuousClock.now
+        var instant = start
+        let coordinator = MinutesCoordinator(
+            protection: MinutesProtection(notifications: NotificationCenter(), permitsSleepOnly: true),
+            recorder: input, judge: { _ in .wait }, now: { instant }, activityFactory: activity.make
+        )
+        try coordinator.start(mode: .contextual, transcriber: recognition, language: "ja")
+        // Room noise above the energy gate, so only the classifier can call it quiet.
+        func tick(_ index: Int, _ state: MinutesVoiceActivityUpdate.State) {
+            instant = start + .milliseconds(100 * index)
+            input.addSamples([Float](repeating: 0.004, count: 1_600))
+            coordinator.update()
+            activity.send(state, range: (index * 1_600)..<((index + 1) * 1_600))
+            coordinator.update()
         }
+        for index in 0..<10 { tick(index, .speech) }
+        await recognition.waitUntilReceived(16_000)
+        await recognition.send("エアロビクスをやってる", range: 0..<8_000, revision: 1, final: true, through: 8_000)
+        await recognition.send("みんなで", range: 8_000..<16_000, revision: 2)
+        for index in 10..<45 { tick(index, .nonSpeech) }
+        XCTAssertNil(coordinator.confirmedMinutes, "Provisional text is still being recognized")
+
+        await recognition.send("みんなで", range: 8_000..<16_000, revision: 3, final: true, through: 16_000)
+        await eventually { coordinator.update(); return coordinator.confirmedMinutes != nil }
+        XCTAssertEqual(coordinator.confirmedMinutes, "エアロビクスをやってるみんなで")
+        XCTAssertNil(coordinator.snapshot.draft)
+        XCTAssertFalse(coordinator.snapshot.judgmentFailed)
+
+        // A new phrase waits for its own silence and starts a new line.
+        for index in 45..<50 { tick(index, .speech) }
+        await recognition.send("それで", range: 72_000..<80_000, revision: 4, final: true, through: 80_000)
+        for index in 50..<78 { tick(index, .nonSpeech) }
+        XCTAssertEqual(coordinator.snapshot.pendingCount, 1)
+        for index in 78..<81 { tick(index, .nonSpeech) }
+        await eventually { coordinator.update(); return coordinator.snapshot.pendingCount == 2 }
+        XCTAssertEqual(coordinator.confirmedMinutes, "エアロビクスをやってるみんなで\nそれで")
+        XCTAssertTrue(coordinator.snapshot.isRecording)
+        coordinator.stop()
+        await eventually { coordinator.update(); return !coordinator.snapshot.isFinishing }
     }
 
     func testContextualSilenceWithoutDetectorStartsAtLatestRecognition() async throws {
@@ -371,7 +365,7 @@ final class MinutesCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.recovery()?.pending, ["議事録を記録します"])
     }
 
-    func testBatchStopJudgesOnceAndKeepsWaitOrFailureForRecovery() async throws {
+    func testBatchStopFallsBackAfterWaitOrRepeatedFailure() async throws {
         for outcome in [FinalJudgmentProbe.Outcome.wait, .fail] {
             let input = TestCapture()
             let probe = FinalJudgmentProbe(outcome)
@@ -389,9 +383,9 @@ final class MinutesCoordinatorTests: XCTestCase {
             for _ in 0..<5 { coordinator.update() }
 
             let calls = await probe.calls
-            XCTAssertEqual(calls, 1)
-            XCTAssertNil(coordinator.confirmedMinutes)
-            XCTAssertEqual(coordinator.recovery()?.draft, "日程については")
+            XCTAssertEqual(calls, outcome == .wait ? 1 : 2)
+            XCTAssertEqual(coordinator.confirmedMinutes, "日程については")
+            XCTAssertNil(coordinator.recovery()?.draft)
             XCTAssertThrowsError(try coordinator.start(mode: .contextual, transcriber: recognizer, language: "ja"))
             XCTAssertTrue(coordinator.discardRecovery())
             XCTAssertNoThrow(try coordinator.start(mode: .contextual, transcriber: recognizer, language: "ja"))
@@ -428,10 +422,11 @@ final class MinutesCoordinatorTests: XCTestCase {
         for _ in 0..<5 { coordinator.update() }
         let calls = await model.calls
         XCTAssertEqual(calls, 2)
-        XCTAssertEqual(coordinator.recovery()?.draft, "日程については")
+        XCTAssertEqual(coordinator.confirmedMinutes, "日程については")
+        XCTAssertNil(coordinator.recovery()?.draft)
     }
 
-    func testStreamEOFJudgesTheTailAfterConfirmingPrefixAndKeepsRemainder() async throws {
+    func testStreamEOFJudgesTheTailAfterConfirmingPrefixAndDrainsRemainder() async throws {
         let input = TestCapture()
         let probe = FinalJudgmentProbe(.confirmPrefix)
         let coordinator = MinutesCoordinator(
@@ -448,8 +443,8 @@ final class MinutesCoordinatorTests: XCTestCase {
 
         let calls = await probe.calls
         XCTAssertEqual(calls, 2)
-        XCTAssertEqual(coordinator.recovery()?.pending, ["会議を始めます。"])
-        XCTAssertEqual(coordinator.recovery()?.draft, "日程については")
+        XCTAssertEqual(coordinator.confirmedMinutes, "会議を始めます。\n日程については")
+        XCTAssertNil(coordinator.recovery()?.draft)
     }
 
     func testStreamEOFConfirmsCompleteTailAfterPrefix() async throws {
@@ -498,7 +493,7 @@ final class MinutesCoordinatorTests: XCTestCase {
         await eventually { !coordinator.snapshot.isFinishing }
     }
 
-    func testJudgmentTimeoutKeepsDraftAndStopWorksWhileModelIgnoresCancellation() async throws {
+    func testJudgmentCapDrainsOnStopWhileModelIgnoresCancellation() async throws {
         let input = TestCapture()
         let lock = TestLockProvider()
         let model = DelayedJudgment()
@@ -520,11 +515,13 @@ final class MinutesCoordinatorTests: XCTestCase {
         XCTAssertTrue(coordinator.snapshot.isRecording)
 
         coordinator.stop()
-        XCTAssertFalse(coordinator.snapshot.isFinishing)
-        XCTAssertEqual(coordinator.recovery()?.draft, "日程については")
+        instant += .seconds(2)
+        await eventually { coordinator.update(); return !coordinator.snapshot.isFinishing }
+        XCTAssertEqual(coordinator.confirmedMinutes, "日程については")
+        XCTAssertNil(coordinator.recovery()?.draft)
         await model.reply()
-        await eventually { coordinator.discardRecovery() }
-        XCTAssertTrue(coordinator.confirmedMinutes == nil)
+        await Task.yield()
+        XCTAssertEqual(coordinator.confirmedMinutes, "日程については")
         XCTAssertEqual(input.stops, [false])
     }
 
@@ -588,7 +585,7 @@ final class MinutesCoordinatorTests: XCTestCase {
         }
     }
 
-    func testTimedOutJudgmentDoesNotAutomaticallyRetryOnProvisionalSpeech() async throws {
+    func testTimeoutRetryNeverConfirmsProvisionalSpeech() async throws {
         let input = TestCapture()
         let recognition = ControlledStreamingRecognition()
         let model = DelayedJudgment()
@@ -607,18 +604,47 @@ final class MinutesCoordinatorTests: XCTestCase {
         instant = instant.advanced(by: .seconds(4))
         coordinator.update()
         await model.reply()
-        await eventually { coordinator.canRetryJudgment }
-        let calls = await model.calls
-        XCTAssertEqual(calls, 1)
+        await eventuallyAsync { await model.calls == 2 }
         XCTAssertNil(coordinator.confirmedMinutes)
-        // Leaving contextual mode before the fixture's EOF keeps this test
-        // scoped to normal retries, rather than triggering the final call.
+        await model.reply()
+        await eventually { coordinator.confirmedMinutes == "日程については" }
+        XCTAssertEqual(coordinator.snapshot.draft, "続く発話")
         XCTAssertTrue(coordinator.setMode(.silence(.init())))
         coordinator.stop()
         await eventually { !coordinator.snapshot.isFinishing }
     }
 
-    func testJudgmentRetryBecomesAvailableOnlyAfterTimedOutTaskReturns() async throws {
+    func testErrorFromRevisedLookaheadCannotTriggerFallback() async throws {
+        let input = TestCapture()
+        let recognition = ControlledStreamingRecognition()
+        let model = DelayedJudgment()
+        let coordinator = MinutesCoordinator(
+            protection: MinutesProtection(notifications: NotificationCenter(), permitsSleepOnly: true),
+            recorder: input, judge: { request in
+                let decision = await model.evaluate(request)
+                if request.pieces.last?.text == "仮の後続" { throw MinutesJudge.Failure.candidateTooLarge }
+                return decision
+            }, now: { .now })
+        try coordinator.start(mode: .contextual, transcriber: recognition, language: "ja")
+        input.addVoice()
+        coordinator.update()
+        await recognition.waitUntilReceived(16_000)
+        await recognition.send("予定です", range: 0..<8_000, revision: 1, final: true, through: 8_000)
+        await model.waitUntilStarted()
+        await recognition.send("仮の後続", range: 8_000..<16_000, revision: 2)
+        await model.reply(.wait)
+        await model.waitUntilStarted()
+        await recognition.send("訂正された後続", range: 8_000..<16_000, revision: 3)
+        await model.reply()
+        await eventuallyAsync { await model.calls == 3 }
+        XCTAssertNil(coordinator.confirmedMinutes)
+        await model.reply()
+        await eventually { coordinator.confirmedMinutes == "予定です" }
+        coordinator.stop()
+        await eventually { coordinator.update(); return !coordinator.snapshot.isFinishing }
+    }
+
+    func testJudgmentRetriesAutomaticallyAfterTimedOutTaskReturns() async throws {
         let input = TestCapture()
         let model = DelayedJudgment()
         var instant = ContinuousClock().now
@@ -639,11 +665,8 @@ final class MinutesCoordinatorTests: XCTestCase {
         coordinator.retryJudgment()
         XCTAssertTrue(coordinator.snapshot.judgmentFailed)
         await model.reply()
-        await eventually { coordinator.canRetryJudgment }
+        await eventuallyAsync { await model.calls == 2 }
         XCTAssertNil(coordinator.confirmedMinutes)
-
-        coordinator.retryJudgment()
-        await model.waitUntilStarted()
         let calls = await model.calls
         XCTAssertEqual(calls, 2)
         XCTAssertFalse(coordinator.canRetryJudgment)
@@ -652,7 +675,7 @@ final class MinutesCoordinatorTests: XCTestCase {
         coordinator.stop()
     }
 
-    func testModeRoundTripAndStopPreserveDraftWhenCancelledJudgmentDoesNotReturn() async throws {
+    func testModeRoundTripAndStopDrainOnceWhenCancelledJudgmentDoesNotReturn() async throws {
         let input = TestCapture()
         let model = DelayedJudgment()
         var instant = ContinuousClock().now
@@ -671,15 +694,15 @@ final class MinutesCoordinatorTests: XCTestCase {
         XCTAssertTrue(coordinator.setMode(.contextual))
         coordinator.stop()
         XCTAssertTrue(coordinator.snapshot.isFinishing)
-        instant = instant.advanced(by: .seconds(4))
+        instant = instant.advanced(by: .seconds(6))
         coordinator.update()
-        XCTAssertFalse(coordinator.snapshot.isFinishing)
-        XCTAssertEqual(coordinator.recovery()?.draft, "日程については")
-        XCTAssertNil(coordinator.confirmedMinutes)
+        await eventually { coordinator.update(); return !coordinator.snapshot.isFinishing }
+        XCTAssertNil(coordinator.recovery()?.draft)
+        XCTAssertEqual(coordinator.confirmedMinutes, "日程については")
 
         await model.reply()
-        await eventually { coordinator.discardRecovery() }
-        XCTAssertNil(coordinator.confirmedMinutes)
+        await Task.yield()
+        XCTAssertEqual(coordinator.confirmedMinutes, "日程については")
         XCTAssertEqual(input.stops, [false])
     }
 
@@ -703,15 +726,14 @@ final class MinutesCoordinatorTests: XCTestCase {
         coordinator.update()
         XCTAssertFalse(coordinator.snapshot.judgmentFailed)
         XCTAssertNil(coordinator.confirmedMinutes)
-        XCTAssertTrue(coordinator.setMode(.contextual))
-        XCTAssertTrue(coordinator.snapshot.judgmentFailed)
         coordinator.stop()
-        XCTAssertTrue(coordinator.snapshot.judgmentFailed)
-        XCTAssertFalse(coordinator.snapshot.isFinishing)
-        XCTAssertEqual(coordinator.recovery()?.draft, "日程については")
+        await eventually { coordinator.update(); return !coordinator.snapshot.isFinishing }
+        XCTAssertFalse(coordinator.snapshot.judgmentFailed)
+        XCTAssertEqual(coordinator.confirmedMinutes, "日程については")
 
         await model.reply()
-        await eventually { coordinator.discardRecovery() }
+        await Task.yield()
+        XCTAssertEqual(coordinator.confirmedMinutes, "日程については")
     }
 
     func testStreamingRevisesDraftAcrossWindowsAndWritesOnlyFinalPhrase() async throws {
@@ -860,7 +882,7 @@ final class MinutesCoordinatorTests: XCTestCase {
         XCTAssertTrue(coordinator.confirmedMinutes == nil)
     }
 
-    func testEditorReceivesFinalSpeechWhileJudgmentIsPendingButNeverTheVolatileTail() async throws {
+    func testEditorWaitsForJudgmentAndNeverReceivesTheVolatileTail() async throws {
         let input = TestCapture()
         let recognition = ControlledStreamingRecognition()
         let model = DelayedJudgment()
@@ -889,12 +911,13 @@ final class MinutesCoordinatorTests: XCTestCase {
         await recognition.send("日程は", range: 0..<5_000, revision: 2, final: true, through: 5_000)
         await model.waitUntilStarted()
         await recognition.send("今日", range: 5_000..<9_000, revision: 3)
-        await eventually { coordinator.update(); return sent == ["日程は"] && coordinator.snapshot.hasUnverifiedDelivery }
-        XCTAssertEqual(coordinator.snapshot.draft, "今日")
+        await eventually { coordinator.snapshot.draft == "日程は今日" }
+        XCTAssertTrue(sent.isEmpty)
+        XCTAssertNil(coordinator.confirmedMinutes)
         await recognition.send("明日です。", range: 5_000..<12_000, revision: 4, final: true, through: 12_000)
         await model.reply(.wait)
         instant += .seconds(1)
-        await eventually { coordinator.update(); return sent == ["日程は", "明日です。"] }
+        await eventually { coordinator.update(); return sent == ["日程は明日です。"] }
         coordinator.stop()
         await eventually { coordinator.update(); return !coordinator.snapshot.isFinishing }
         XCTAssertEqual(coordinator.confirmedMinutes, "日程は明日です。")
@@ -936,13 +959,11 @@ final class MinutesCoordinatorTests: XCTestCase {
         }
     }
 
-    /// Sends three phrases with a long pause before the last, judged by the shipping rules.
-    /// Every sentence here ends clearly, so the on-device model is never asked.
+    /// Sends three phrases with a long pause before the last.
     private func editorText(_ texts: [String], correct: @escaping (String) -> String = { $0 },
                             judge: MinutesCoordinator.Judge? = nil) async throws -> String {
         let input = TestCapture()
         let recognition = ControlledStreamingRecognition()
-        let shipping = MinutesJudge()
         var instant = ContinuousClock.now
         var sent = ""
         let editor = MinutesDestination(displayName: "Code", selection: { NSRange(location: 0, length: 0) },
@@ -954,7 +975,8 @@ final class MinutesCoordinatorTests: XCTestCase {
         })
         let coordinator = MinutesCoordinator(
             protection: MinutesProtection(notifications: NotificationCenter(), permitsSleepOnly: true),
-            recorder: input, judge: judge ?? { try await shipping.decide($0) }, now: { instant }, correct: correct)
+            recorder: input, judge: judge ?? { _ in throw MinutesJudge.Failure.unavailable },
+            now: { instant }, correct: correct)
         try coordinator.start(destination: editor, mode: .contextual, transcriber: recognition, language: "ja")
         input.addVoice()
         coordinator.update()
@@ -980,9 +1002,27 @@ final class MinutesCoordinatorTests: XCTestCase {
         return sent
     }
 
-    func testShippingRulesSeparateSentencesAndParagraphsInTheEditor() async throws {
+    func testUnavailableModelFallsBackToSentenceAndPauseRules() async throws {
         let text = try await editorText(["会議を始めます。", "資料を共有します。", "次の議題です。"])
         XCTAssertEqual(text, "会議を始めます。\n資料を共有します。\n\n次の議題です。")
+    }
+
+    func testJudgedTopicBoundaryOverridesTimeBetweenSpeechResults() async throws {
+        let text = try await editorText(["来週リリースします", "次は予算についてです。", "申請は今日までです。"],
+                                        judge: { request in
+            let boundary: MinutesConfirmation.Break =
+                request.pieces[0].text == "次は予算についてです。" ? .paragraph : .line
+            return .confirm(pieceCount: request.stableCount, leadingBreak: boundary)
+        })
+        XCTAssertEqual(text, "来週リリースします\n\n次は予算についてです。\n申請は今日までです。")
+    }
+
+    func testJudgmentKeepsShortResponseWithoutCreatingAnExtraLine() async throws {
+        let text = try await editorText(["あ。", "金曜日を予定しています。", "はい。"], judge: { request in
+            .confirm(pieceCount: request.stableCount,
+                     leadingBreak: request.pieces[0].text == "金曜日を予定しています。" ? .sameLine : .line)
+        })
+        XCTAssertEqual(text, "あ。金曜日を予定しています。\nはい。")
     }
 
     func testDictionaryCorrectsEditorAndAppTextButNeverBlanksAPhrase() async throws {
@@ -1025,7 +1065,11 @@ final class MinutesCoordinatorTests: XCTestCase {
         let entries = [DictionaryEntry(wrong: "OKです。", right: " ")]
         let text = try await editorText(["we use the API", "OKです。PDFを共有します。", "以上です。"],
                                         correct: { CorrectionRules.apply($0, entries: entries) },
-                                        judge: { _ in .wait })
+                                        judge: { request in
+                                            .confirm(pieceCount: request.stableCount,
+                                                     leadingBreak: request.previousText == nil ? .line :
+                                                         (request.pieces[0].text == "以上です。" ? .paragraph : .sameLine))
+                                        })
         XCTAssertEqual(text, "we use the API PDFを共有します。\n\n以上です。")
     }
 
@@ -1055,7 +1099,7 @@ final class MinutesCoordinatorTests: XCTestCase {
         XCTAssertNil(coordinator.confirmedMinutes)
     }
 
-    func testSentenceConfirmationIsReportedAfterItsTextWasAlreadySent() async throws {
+    func testSentenceConfirmationControlsWhenTextCanBeSent() async throws {
         for bySilence in [false, true] {
             let input = TestCapture()
             let recognition = ControlledStreamingRecognition()
@@ -1085,10 +1129,11 @@ final class MinutesCoordinatorTests: XCTestCase {
             coordinator.update()
             await recognition.waitUntilReceived(16_000)
             await recognition.send("日程は明日です。", range: 0..<12_000, revision: 1, final: true, through: 12_000)
-            XCTAssertEqual(coordinator.confirmedMinutes, "日程は明日です。", "Sent before the judgment")
+            XCTAssertNil(coordinator.confirmedMinutes)
             await eventually { judged }
             if bySilence {
                 XCTAssertTrue(confirmed.isEmpty)
+                XCTAssertNil(coordinator.confirmedMinutes)
                 instant += .seconds(4)
                 coordinator.update()
             }
@@ -1132,7 +1177,8 @@ final class MinutesCoordinatorTests: XCTestCase {
         await eventuallyAsync { coordinator.update(); return await recognition.sessionsStarted == 2 }
         let finalized = await recognition.finalizedSampleCounts
         XCTAssertEqual(finalized, [27_200])
-        XCTAssertEqual(coordinator.snapshot.undeliveredCount, 1)
+        XCTAssertEqual(coordinator.snapshot.undeliveredCount, 0)
+        XCTAssertEqual(coordinator.snapshot.draft, "認識済み")
         coordinator.stop()
         await eventually { coordinator.update(); return !coordinator.snapshot.isFinishing }
         let consumed = await recognition.consumedSamples
@@ -1317,7 +1363,8 @@ final class MinutesCoordinatorTests: XCTestCase {
         let recovery = try XCTUnwrap(coordinator.recovery())
         assertCoverage(recovery.audio, from: 1_600, through: 20_800)
         XCTAssertEqual(recovery.audio.flatMap(\.clip.samples), Array(voice.dropFirst(1_600)) + silence)
-        XCTAssertEqual(recovery.draft, "確定候補次の発言")
+        XCTAssertNil(recovery.draft)
+        XCTAssertEqual(coordinator.confirmedMinutes, "確定候補次の発言")
         XCTAssertEqual(input.stopRequests, [false])
         let counts = await recognition.sampleCounts
         XCTAssertEqual(counts, [20_800, 16_000])

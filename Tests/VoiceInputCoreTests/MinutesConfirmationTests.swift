@@ -4,47 +4,35 @@ import XCTest
 final class MinutesConfirmationTests: XCTestCase {
     typealias Confirmation = MinutesConfirmation
 
-    func testPublishedPrefixStaysInContextUntilBoundaryWithoutBeingQueuedTwice() throws {
+    func testWaitKeepsDraftAndOnlyConfirmedPrefixIsQueued() throws {
         var confirmation = Confirmation(mode: .contextual)
         var output: [String] = []
         let enqueue: (String, Range<Int>) -> Bool = { text, _ in output.append(text); return true }
         let head = Confirmation.Piece(audioRange: 0..<10, text: "VS")
         let tail = Confirmation.Piece(audioRange: 10..<20, text: "Code")
-        let next = Confirmation.Piece(audioRange: 20..<30, text: "次の話")
         confirmation.replaceCandidate([head], stableCount: 1, revision: 1)
-        XCTAssertFalse(confirmation.publishStableSpeech { _, _ in false })
-        XCTAssertEqual(confirmation.draft, "VS")
-        XCTAssertTrue(confirmation.publishStableSpeech(enqueue: enqueue))
         let first = try XCTUnwrap(confirmation.beginJudgment())
         XCTAssertEqual(confirmation.resolve(first, decision: .wait, enqueue: enqueue), .waiting)
-        XCTAssertEqual(confirmation.replaceCandidate([head, tail], stableCount: 1, revision: 2), .accepted)
-        XCTAssertNil(confirmation.beginJudgment(), "Volatile changes need no new judgment after publication")
-        XCTAssertEqual(confirmation.draft, "Code")
-        XCTAssertEqual(confirmation.replaceCandidate([tail], stableCount: 1, revision: 3), .invalid)
-        XCTAssertEqual(confirmation.replaceCandidate([head, tail], stableCount: 2, revision: 3), .accepted)
-        XCTAssertTrue(confirmation.publishStableSpeech(enqueue: enqueue))
+        XCTAssertTrue(output.isEmpty)
+        XCTAssertEqual(confirmation.draft, "VS")
+        XCTAssertEqual(confirmation.replaceCandidate([head, tail], stableCount: 2, revision: 2), .accepted)
         let second = try XCTUnwrap(confirmation.beginJudgment())
-        XCTAssertEqual(second.pieces, [head, tail])
         XCTAssertEqual(confirmation.resolve(second, decision: .confirm(pieceCount: 1, leadingBreak: .line),
                                             enqueue: enqueue), .queued)
+        XCTAssertEqual(confirmation.draft, "Code")
+        let third = try XCTUnwrap(confirmation.beginJudgment())
+        XCTAssertEqual(third.previousText, "VS")
+        XCTAssertEqual(confirmation.resolve(third, decision: .confirm(pieceCount: 1, leadingBreak: .sameLine),
+                                            enqueue: enqueue), .queued)
         XCTAssertNil(confirmation.draft)
-        XCTAssertTrue(confirmation.confirmAfterSilence(enqueue: enqueue) == true)
-        confirmation.replaceCandidate([next], stableCount: 1, revision: 4)
-        XCTAssertTrue(confirmation.publishStableSpeech(enqueue: enqueue))
-        confirmation.setMode(.silence(.init()))
-        confirmation.confirmSilence(through: 30, final: true, enqueue: enqueue)
-        XCTAssertEqual(output, ["VS", " Code", "\n次の話"])
+        XCTAssertEqual(output, ["VS", " Code"])
     }
 
-    /// Text sent to the editor when no judgment resolves, all at once or piece by piece.
-    private func published(_ pieces: [Confirmation.Piece], oneByOne: Bool) -> String {
+    private func formattedByRules(_ pieces: [Confirmation.Piece]) -> String {
         var confirmation = Confirmation(mode: .contextual)
         var output = ""
-        for count in (oneByOne ? 1 : pieces.count)...pieces.count {
-            XCTAssertEqual(confirmation.replaceCandidate(Array(pieces.prefix(count)), stableCount: count, revision: count),
-                           .accepted)
-            XCTAssertTrue(confirmation.publishStableSpeech { text, _ in output += text; return true })
-        }
+        XCTAssertEqual(confirmation.replaceCandidate(pieces, stableCount: pieces.count, revision: 1), .accepted)
+        XCTAssertEqual(confirmation.confirmByRules { text, _ in output += text; return true }, true)
         return output
     }
 
@@ -61,8 +49,7 @@ final class MinutesConfirmationTests: XCTestCase {
             let pieces = texts.enumerated().map { index, text in
                 Confirmation.Piece(audioRange: (index * 10)..<(index * 10 + 10), text: text)
             }
-            XCTAssertEqual(published(pieces, oneByOne: true), expected)
-            XCTAssertEqual(published(pieces, oneByOne: false), expected)
+            XCTAssertEqual(formattedByRules(pieces), expected)
         }
     }
 
@@ -96,7 +83,7 @@ final class MinutesConfirmationTests: XCTestCase {
         XCTAssertEqual(output, ["会議を始めます。", "\n\n次の議題です。"])
     }
 
-    func testLongPauseAfterClearEndingStartsParagraphWhetherOrNotItWasConfirmed() throws {
+    func testFallbackAppliesTwoSecondThresholdAndRespectsUnrecognizedAudio() throws {
         // Unrecognized audio leaves less than two seconds of quiet on either side in the fourth case.
         let cases: [(first: String, nextStart: Int, unrecognized: Range<Int>?, confirmed: String, pending: String)] = [
             ("会議を始めます。", 48_000, nil, "\n\n", "\n\n"),
@@ -113,7 +100,6 @@ final class MinutesConfirmationTests: XCTestCase {
                 var output: [String] = []
                 let enqueue: (String, Range<Int>) -> Bool = { text, _ in output.append(text); return true }
                 confirmation.replaceCandidate([first], stableCount: 1, revision: 1)
-                XCTAssertTrue(confirmation.publishStableSpeech(enqueue: enqueue))
                 if confirmsFirst {
                     let request = try XCTUnwrap(confirmation.beginJudgment())
                     XCTAssertEqual(confirmation.resolve(request, decision: .confirm(pieceCount: 1, leadingBreak: .line),
@@ -121,9 +107,9 @@ final class MinutesConfirmationTests: XCTestCase {
                 }
                 if let gap = example.unrecognized { confirmation.recordUnrecognizedAudio(gap) }
                 XCTAssertEqual(confirmation.replaceCandidate([first, next], stableCount: 2, revision: 2), .accepted)
-                XCTAssertTrue(confirmation.publishStableSpeech(enqueue: enqueue))
                 let separator = confirmsFirst ? example.confirmed : example.pending
-                XCTAssertEqual(output, [example.first, separator + next.text], "\(example), confirmed: \(confirmsFirst)")
+                XCTAssertEqual(confirmation.confirmByRules(enqueue: enqueue), true)
+                XCTAssertEqual(output.joined(), example.first + separator + next.text, "\(example), confirmed: \(confirmsFirst)")
             }
         }
     }
@@ -323,19 +309,30 @@ final class MinutesConfirmationTests: XCTestCase {
         XCTAssertEqual(confirmation.beginJudgment()?.revision, 0)
     }
 
-    func testContextualModeBreaksLinesInsideOneRecognitionResult() throws {
-        let first = Confirmation.Piece(audioRange: 0..<16_000, text: "会議を始めます。資料を共有します。")
-        let second = Confirmation.Piece(audioRange: 16_000..<32_000, text: "次の議題です。以上です。")
+    func testModelCanLayOutMultipleSentencesInsideOneRecognitionResult() throws {
+        let piece = Confirmation.Piece(audioRange: 0..<16_000, text: "あ。よろしくお願いします。次は予算です。")
         var confirmation = Confirmation(mode: .contextual)
         var output: [String] = []
         let enqueue: (String, Range<Int>) -> Bool = { text, _ in output.append(text); return true }
-        confirmation.replaceCandidate([first], stableCount: 1, revision: 1)
-        XCTAssertTrue(confirmation.publishStableSpeech(enqueue: enqueue))
-        confirmation.replaceCandidate([first, second], stableCount: 2, revision: 2)
-        XCTAssertTrue(confirmation.publishStableSpeech(enqueue: enqueue))
-        XCTAssertEqual(output, ["会議を始めます。\n資料を共有します。", "\n次の議題です。\n以上です。"])
-        // The judge still sees what the recognizer returned.
-        XCTAssertEqual(try XCTUnwrap(confirmation.beginJudgment()).pieces, [first, second])
+        confirmation.replaceCandidate([piece], stableCount: 1, revision: 1)
+        let request = try XCTUnwrap(confirmation.beginJudgment())
+        XCTAssertEqual(confirmation.resolve(request,
+            decision: .confirm(pieceCount: 1, leadingBreak: .line, internalBreaks: [.sameLine, .paragraph]),
+            enqueue: enqueue), .queued)
+        XCTAssertEqual(output, ["あ。よろしくお願いします。\n\n次は予算です。"])
+    }
+
+    func testMalformedModelLayoutDoesNotConsumeTheDraft() throws {
+        let piece = Confirmation.Piece(audioRange: 0..<16_000, text: "始めます。次の議題です。")
+        var confirmation = Confirmation(mode: .contextual)
+        confirmation.replaceCandidate([piece], stableCount: 1, revision: 1)
+        let request = try XCTUnwrap(confirmation.beginJudgment())
+        XCTAssertEqual(confirmation.resolve(request,
+            decision: .confirm(pieceCount: 1, leadingBreak: .line, internalBreaks: [])) { _, _ in
+                XCTFail("Invalid layout must not be sent")
+                return false
+            }, .stale)
+        XCTAssertEqual(confirmation.draft, piece.text)
     }
 
     func testSilenceModeKeepsOneRecognitionResultOnOneLine() {
@@ -355,10 +352,10 @@ final class MinutesConfirmationTests: XCTestCase {
         var confirmation = Confirmation(mode: .contextual, draftByteLimit: text.utf8.count)
         var session = MinutesSession()
         XCTAssertEqual(confirmation.replaceCandidate([piece], stableCount: 1, revision: 1), .accepted)
-        XCTAssertTrue(confirmation.publishStableSpeech { text, range in
+        XCTAssertEqual(confirmation.confirmByRules { text, range in
             if case .queued = session.confirm(text, audioRange: range) { return true }
             return false
-        })
+        }, true)
         XCTAssertEqual(session.pending.map(\.text), ["始めます。\n続けます。"])
     }
 }
