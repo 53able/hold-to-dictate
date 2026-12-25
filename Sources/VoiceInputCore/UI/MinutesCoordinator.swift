@@ -64,7 +64,7 @@ public final class MinutesCoordinator {
         case judgmentInvalidated(id: UUID, reason: MinutesConfirmation.ReplayInvalidation, at: ContinuousClock.Instant)
         case judgmentResolved(id: UUID, outcome: JudgmentOutcome, at: ContinuousClock.Instant)
         case candidateDiagnostics(MinutesConfirmation.ReplayCandidateDiagnostics)
-        /// No id when sustained silence, rather than a judgment, confirmed the text.
+        /// No id when sustained silence closes the sentence.
         case confirmed(id: UUID?, range: Range<Int>, at: ContinuousClock.Instant)
         case recognitionEnded(RecognitionEnd)
         case finished(stableCandidate: Bool, volatileCandidate: Bool)
@@ -120,7 +120,6 @@ public final class MinutesCoordinator {
         var pieces: [MinutesConfirmation.Piece] = []
         var revision = 0
         var frontier = 0
-        var lastQueuedEnd = 0
         var assembler = MinutesAudioAssembler()
         var stream: StreamingRun?
         var activity: (any MinutesVoiceActivity)?
@@ -203,7 +202,6 @@ public final class MinutesCoordinator {
 
         func enqueue(_ text: String, range: Range<Int>) -> Bool {
             guard case .queued = session.confirm(text, audioRange: range) else { return false }
-            lastQueuedEnd = range.upperBound
             return true
         }
     }
@@ -233,8 +231,15 @@ public final class MinutesCoordinator {
 
         private static let rotationWindowSize = 320
 
-        var rotationFrameSize: Int? {
-            needsQuietRotation && heardEnergy && submittedThrough - baseOffset >= 6 * 16_000 ? Self.rotationWindowSize : nil
+        // Avoid cutting a short word or a leading noise into a stream of its own.
+        var canUseShortPause: Bool {
+            guard let firstEnergyOffset else { return false }
+            return submittedThrough - firstEnergyOffset >= 19_200 // 1.2 s at 16 kHz
+        }
+
+        func rotationFrameSize(shortPause: Bool) -> Int? {
+            guard needsQuietRotation, heardEnergy else { return nil }
+            return shortPause || submittedThrough - baseOffset >= 6 * 16_000 ? Self.rotationWindowSize : nil
         }
 
         init(input: AsyncStream<AudioClip>.Continuation, baseOffset: Int, needsQuietRotation: Bool) {
@@ -772,7 +777,8 @@ public final class MinutesCoordinator {
                 stopWithRecovery(run, reason: .capacity, failure: .streamUnresolvedLimit)
                 return
             }
-            let windowSize = stream.rotationFrameSize ?? Self.sampleRate / 10
+            let shortPause = run.confirmation.mode == .contextual && run.destination != nil && stream.canUseShortPause
+            let windowSize = stream.rotationFrameSize(shortPause: shortPause) ?? Self.sampleRate / 10
             let fetchLimit = min(windowSize, room, recognitionAllowance(for: run, status: current))
             guard fetchLimit > 0, draining || current.pendingSampleCount >= fetchLimit,
                   let window = recorder.drain(id: run.id, maxSamples: fetchLimit) else { break }
@@ -794,7 +800,9 @@ public final class MinutesCoordinator {
             stream.submittedThrough = window.audioRange.upperBound
             switch stream.input.yield(clip) {
             case .enqueued:
-                let acousticPause = stream.unresolvedSampleCount >= 12 * Self.sampleRate ? 2_400 : 4_800
+                // 200 ms for live text, 300 ms normally, 150 ms near the unresolved limit.
+                let normalPause = shortPause ? 3_200 : 4_800
+                let acousticPause = stream.unresolvedSampleCount >= 12 * Self.sampleRate ? 2_400 : normalPause
                 if !draining, stream.shouldRotate(after: clip, minimumQuietSamples: acousticPause) {
                     stream.rotating = true
                     closeStreamInput(stream, at: now)
@@ -842,7 +850,7 @@ public final class MinutesCoordinator {
                 range = translated
             }
             let piece = MinutesConfirmation.Piece(audioRange: range, text: local.text)
-            let precedingEnd = run.pieces.last?.audioRange.upperBound ?? run.lastQueuedEnd
+            let precedingEnd = run.pieces.last?.audioRange.upperBound ?? run.confirmation.confirmedThrough ?? 0
             guard !range.isEmpty, range.lowerBound >= precedingEnd,
                   range.upperBound <= stream.submittedThrough,
                   !piece.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -1182,6 +1190,14 @@ public final class MinutesCoordinator {
                 finishWithoutFurtherRecognition(run)
             }
         case .contextual:
+            if run.stopReason == nil, run.stream != nil, !run.pieces.isEmpty, run.activeDestination != nil {
+                guard run.confirmation.publishStableSpeech(enqueue: run.enqueue) else {
+                    updateDraft(run)
+                    stopWithRecovery(run, reason: .capacity, failure: .confirmedOutputRejected)
+                    return
+                }
+                deliver(run, at: now())
+            }
             updateDraft(run)
             if let observe = onReplayEvent, run.replayStableHead != run.pieces.first {
                 run.replayStableHead = run.pieces.first
@@ -1363,7 +1379,9 @@ public final class MinutesCoordinator {
     }
 
     private func updateDraft(_ run: Run) {
-        run.pieces.removeAll { $0.audioRange.upperBound <= run.lastQueuedEnd }
+        if let end = run.confirmation.confirmedThrough {
+            run.pieces.removeAll { $0.audioRange.upperBound <= end }
+        }
         run.session.setDraft(run.confirmation.draft)
     }
 

@@ -22,6 +22,17 @@ jq -s '[.[].releaseToOutputMs] | sort | {p50: .[length*0.5|floor], p95: .[length
   ~/Library/Logs/VoiceInput/metrics.jsonl
 ```
 
+## 議事録の初回入力を計測する
+
+Apple SpeechAnalyzer と端末内 AI が使える環境で、同じモノラル 16 kHz の日本語音声を実時間で再生する。入力先はテスト内の模擬エディタで、ほかのアプリやクリップボードには書き込まない。
+
+```sh
+HTD_MEETING_AUDIO=/path/to/sample.wav HTD_MEETING_ENGINE=apple HTD_MEETING_EDITOR=1 \
+  swift test --filter MeetingReplayTests/testRealtimeReplay
+```
+
+`meeting first draft` は最初の下書き、最初の `meeting editor insert` は入力処理を呼び出すまでの録音開始からの経過時間。実アプリの描画や貼り付けの所要時間は含まない。テストでは停止後に、模擬エディタが受け取った全文とアプリ内の確定文が一致することも確認する。通常の音声入力用の `releaseToOutputMs` はこの計測には使わない。
+
 ## 手動受け入れテスト
 
 事前に 3 権限を許可し、モデル読み込みの完了を確認する。ログは `metrics.jsonl` を使う。

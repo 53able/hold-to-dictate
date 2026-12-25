@@ -4,6 +4,38 @@ import XCTest
 final class MinutesConfirmationTests: XCTestCase {
     typealias Confirmation = MinutesConfirmation
 
+    func testPublishedPrefixStaysInContextUntilBoundaryWithoutBeingQueuedTwice() throws {
+        var confirmation = Confirmation(mode: .contextual)
+        var output: [String] = []
+        let enqueue: (String, Range<Int>) -> Bool = { text, _ in output.append(text); return true }
+        let head = Confirmation.Piece(audioRange: 0..<10, text: "VS")
+        let tail = Confirmation.Piece(audioRange: 10..<20, text: "Code")
+        let next = Confirmation.Piece(audioRange: 20..<30, text: "次の話")
+        confirmation.replaceCandidate([head], stableCount: 1, revision: 1)
+        XCTAssertFalse(confirmation.publishStableSpeech { _, _ in false })
+        XCTAssertEqual(confirmation.draft, "VS")
+        XCTAssertTrue(confirmation.publishStableSpeech(enqueue: enqueue))
+        let first = try XCTUnwrap(confirmation.beginJudgment())
+        XCTAssertEqual(confirmation.resolve(first, decision: .wait, enqueue: enqueue), .waiting)
+        XCTAssertEqual(confirmation.replaceCandidate([head, tail], stableCount: 1, revision: 2), .accepted)
+        XCTAssertNil(confirmation.beginJudgment(), "Volatile changes need no new judgment after publication")
+        XCTAssertEqual(confirmation.draft, "Code")
+        XCTAssertEqual(confirmation.replaceCandidate([tail], stableCount: 1, revision: 3), .invalid)
+        XCTAssertEqual(confirmation.replaceCandidate([head, tail], stableCount: 2, revision: 3), .accepted)
+        XCTAssertTrue(confirmation.publishStableSpeech(enqueue: enqueue))
+        let second = try XCTUnwrap(confirmation.beginJudgment())
+        XCTAssertEqual(second.pieces, [head, tail])
+        XCTAssertEqual(confirmation.resolve(second, decision: .confirm(pieceCount: 1, leadingBreak: .line),
+                                            enqueue: enqueue), .queued)
+        XCTAssertNil(confirmation.draft)
+        XCTAssertTrue(confirmation.confirmAfterSilence(enqueue: enqueue) == true)
+        confirmation.replaceCandidate([next], stableCount: 1, revision: 4)
+        XCTAssertTrue(confirmation.publishStableSpeech(enqueue: enqueue))
+        confirmation.setMode(.silence(.init()))
+        confirmation.confirmSilence(through: 30, final: true, enqueue: enqueue)
+        XCTAssertEqual(output, ["VS", " Code", "\n次の話"])
+    }
+
     func testReplayCountsOnlyContinuouslyIdenticalResendsAfterValidWait() throws {
         let head = Confirmation.Piece(audioRange: 0..<100, text: "発話")
         let tail = Confirmation.Piece(audioRange: 100..<200, text: "が")
