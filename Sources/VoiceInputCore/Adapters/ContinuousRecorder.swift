@@ -2,11 +2,6 @@ import AVFoundation
 import DictationCore
 import Foundation
 
-public struct ContinuousAudioWindow: Sendable {
-    public let audioRange: Range<Int>
-    public let clip: AudioClip
-}
-
 public struct ContinuousRecordingStatus: Sendable {
     /// True until the microphone has stopped, including during backpressure shutdown.
     public let isRecording: Bool

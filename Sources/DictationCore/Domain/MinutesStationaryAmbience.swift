@@ -2,7 +2,7 @@
 /// waveform. A short burst or a change in energy or crossing rate withdraws
 /// evidence immediately. Typing and speech on top of a steady background can
 /// therefore remain recoverable.
-struct MinutesStationaryAmbience {
+public struct MinutesStationaryAmbience {
     // 20 ms frames at the recorder's 16 kHz sample rate.
     private static let frameSize = 320
     private static let framesPerSecond = 50
@@ -18,9 +18,11 @@ struct MinutesStationaryAmbience {
     private var pendingIsEligible = true
     private var nextOffset: Int?
 
+    public init() {}
+
     /// Certify complete frames using source offsets. A frame can straddle
     /// drain windows. Each fragment needs independent non-speech evidence.
-    mutating func observe(_ window: ContinuousAudioWindow, eligible: Range<Int>?) -> [Range<Int>] {
+    public mutating func observe(_ window: ContinuousAudioWindow, eligible: Range<Int>?) -> [Range<Int>] {
         if nextOffset != window.audioRange.lowerBound { self = Self() }
         nextOffset = window.audioRange.upperBound
         var corroborated: [Range<Int>] = []

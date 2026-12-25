@@ -7,8 +7,6 @@ import FoundationModels
 /// Classifies recognition boundaries using the on-device model. The recording
 /// coordinator owns deadline scheduling and drains cancelled inference tasks.
 public struct MinutesJudge: Sendable {
-    public static let timeoutSeconds: TimeInterval = 4
-
     public enum Failure: Error, Equatable, Sendable {
         case unavailable
         case invalidDecision
