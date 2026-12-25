@@ -204,7 +204,7 @@ public final class MinutesCoordinator {
 
         /// A replacement can blank one sentence of a split result. Its line is dropped.
         private func correctedDroppingBlankLines(_ text: String) -> String {
-            let leadingBlankLine = "^[ \t　]+\n"
+            let leadingBlankLine = "^(?:[ \t　]+\n)+"
             let replaced = correct(text)
             let cleaned = replaced.replacingOccurrences(
                 of: "\n[ \t　]+(?=\n|\\z)|" + leadingBlankLine, with: "", options: .regularExpression)
