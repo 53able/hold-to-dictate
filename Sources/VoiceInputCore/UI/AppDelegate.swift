@@ -81,7 +81,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             isDictationIdle: { [weak self] in self?.pipeline.state == .idle },
             microphoneBlocker: { [weak self] in self?.microphoneBlocker() },
             transcriber: { [unowned self] in self.transcriber },
-            transform: { [dictionary] in dictionary.apply(parts: $0) },
+            // The cleanup mode of dictation also decides whether minutes drop fillers.
+            transform: MinutesController.textTransform(
+                removesFillers: { [settings] in settings.cleanupMode != .off },
+                dictionary: { [dictionary] in dictionary.apply(parts: $0) }),
             notify: { [weak self] in self?.showNotice($0) }
         )
         minutes.refresh()

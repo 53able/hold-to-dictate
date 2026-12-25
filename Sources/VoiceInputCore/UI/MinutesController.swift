@@ -24,6 +24,13 @@ final class MinutesController {
 
     var snapshot: MinutesCoordinator.Snapshot { minutes.snapshot }
 
+    /// Fillers are removed sentence by sentence, then the dictionary is applied across a line.
+    nonisolated static func textTransform(
+        removesFillers: @escaping () -> Bool, dictionary: @escaping MinutesConfirmation.Transform
+    ) -> MinutesConfirmation.Transform {
+        { dictionary(removesFillers() ? $0.map(RuleCleaner.removingFillers) : $0) }
+    }
+
     init(menuBar: MenuBarController, settings: AppSettings, hotkey: HotkeyMonitor, permissions: PermissionManager,
          isDictationIdle: @escaping () -> Bool, microphoneBlocker: @escaping () -> String?,
          transcriber: @escaping () -> Transcriber, transform: @escaping MinutesConfirmation.Transform,

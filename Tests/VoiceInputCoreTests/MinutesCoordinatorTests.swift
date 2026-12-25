@@ -1097,6 +1097,41 @@ final class MinutesCoordinatorTests: XCTestCase {
         coordinator.stop()
     }
 
+    func testMinutesRemoveOnlyClearFillersAndAddNoPunctuation() {
+        let cases = [
+            ("えーと、来週のリリースは金曜日です", "来週のリリースは金曜日です"),
+            ("来週は、あのー、金曜日です。", "来週は、金曜日です。"),
+            ("えーと。", ""),
+            ("えっと", ""),
+            // Short replies and words that only start like a filler stay.
+            ("あ。", "あ。"),
+            ("はい。", "はい。"),
+            ("あのうちに", "あのうちに"),
+            ("ええとても", "ええとても"),
+            ("えー、始めます", "えー、始めます"),
+            // Text without a filler is not normalized.
+            ("VS Code　を開く,", "VS Code　を開く,")
+        ]
+        for (text, expected) in cases {
+            XCTAssertEqual(RuleCleaner.removingFillers(text), expected, text)
+        }
+    }
+
+    func testMinutesTransformFollowsTheCleanupModeAndAppliesTheDictionaryAfterFillers() async throws {
+        let entries = [DictionaryEntry(wrong: "ブイエス", right: "VS")]
+        let dictionary: MinutesConfirmation.Transform = { CorrectionRules.apply(parts: $0, entries: entries) }
+        let cleaned = MinutesController.textTransform(removesFillers: { true }, dictionary: dictionary)
+        let verbatim = MinutesController.textTransform(removesFillers: { false }, dictionary: dictionary)
+        XCTAssertEqual(cleaned(["えーと、ブイエス", "Code"]), ["VS", "Code"])
+        XCTAssertEqual(verbatim(["えーと、ブイエス", "Code"]), ["えーと、VS", "Code"])
+
+        let texts = ["えーと、会議を始めます。", "えーと。", "次の議題です。"]
+        let withoutFillers = try await editorText(texts, transform: cleaned)
+        XCTAssertEqual(withoutFillers, "会議を始めます。\n\n次の議題です。")
+        let withFillers = try await editorText(texts, transform: verbatim)
+        XCTAssertEqual(withFillers, "えーと、会議を始めます。\nえーと。\n次の議題です。")
+    }
+
     func testLockAfterStopKeepsLateFinalSpeechOutOfTheEditor() async throws {
         let input = TestCapture()
         let lock = TestLockProvider()

@@ -32,6 +32,16 @@ public struct RuleCleaner: Cleaner {
         return addTerminalPunctuation(s)
     }
 
+    /// Removes clear fillers and nothing else, for text whose punctuation and line breaks are
+    /// decided elsewhere. Text without a filler is returned as it is, and text that was only
+    /// fillers becomes empty.
+    static func removingFillers(_ input: String) -> String {
+        let removed = removeFillers(input)
+        guard removed != input else { return input }
+        let s = tidyCommas(removed).trimmingCharacters(in: .whitespacesAndNewlines)
+        return s.unicodeScalars.contains(where: { CharacterSet.alphanumerics.contains($0) }) ? s : ""
+    }
+
     // MARK: - Whitespace
 
     private static func collapseHorizontalWhitespace(_ s: String) -> String {
