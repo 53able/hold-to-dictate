@@ -860,6 +860,192 @@ final class MinutesCoordinatorTests: XCTestCase {
         XCTAssertTrue(coordinator.confirmedMinutes == nil)
     }
 
+    func testEditorReceivesFinalSpeechWhileJudgmentIsPendingButNeverTheVolatileTail() async throws {
+        let input = TestCapture()
+        let recognition = ControlledStreamingRecognition()
+        let model = DelayedJudgment()
+        var instant = ContinuousClock.now
+        var sent: [String] = []
+        let editor = MinutesDestination(displayName: "Code", selection: { NSRange(location: 0, length: 0) },
+                                        confirmCaret: { _ in false }, isUserTyping: { false },
+                                        paste: { text, allowed in
+            guard allowed() else { return false }
+            sent.append(text)
+            return true
+        })
+        let coordinator = MinutesCoordinator(
+            protection: MinutesProtection(notifications: NotificationCenter(), permitsSleepOnly: true),
+            recorder: input, judge: { request in
+                if request.revision == 2 { return await model.evaluate(request) }
+                return .confirm(pieceCount: request.stableCount, leadingBreak: .line)
+            }, now: { instant })
+        try coordinator.start(destination: editor, mode: .contextual, transcriber: recognition, language: "ja")
+        input.addVoice()
+        coordinator.update()
+        await recognition.waitUntilReceived(16_000)
+        await recognition.send("予定は", range: 0..<4_000, revision: 1)
+        coordinator.update()
+        XCTAssertNil(coordinator.confirmedMinutes)
+        await recognition.send("日程は", range: 0..<5_000, revision: 2, final: true, through: 5_000)
+        await model.waitUntilStarted()
+        await recognition.send("今日", range: 5_000..<9_000, revision: 3)
+        await eventually { coordinator.update(); return sent == ["日程は"] && coordinator.snapshot.hasUnverifiedDelivery }
+        XCTAssertEqual(coordinator.snapshot.draft, "今日")
+        await recognition.send("明日です。", range: 5_000..<12_000, revision: 4, final: true, through: 12_000)
+        await model.reply(.wait)
+        instant += .seconds(1)
+        await eventually { coordinator.update(); return sent == ["日程は", "明日です。"] }
+        coordinator.stop()
+        await eventually { coordinator.update(); return !coordinator.snapshot.isFinishing }
+        XCTAssertEqual(coordinator.confirmedMinutes, "日程は明日です。")
+        XCTAssertNil(coordinator.snapshot.draft)
+        XCTAssertEqual(coordinator.recovery()?.pending.joined(), sent.joined())
+    }
+
+    func testEditorReceivesSpeechFinalizedAfterStopWhateverTheFinalJudgment() async throws {
+        for outcome in [FinalJudgmentProbe.Outcome.wait, .fail] {
+            let input = TestCapture()
+            let probe = FinalJudgmentProbe(outcome)
+            var instant = ContinuousClock.now
+            var sent: [String] = []
+            let editor = MinutesDestination(displayName: "Code", selection: { NSRange(location: 0, length: 0) },
+                                            confirmCaret: { _ in true }, isUserTyping: { false },
+                                            paste: { text, allowed in
+                guard allowed() else { return false }
+                sent.append(text)
+                return true
+            })
+            let coordinator = MinutesCoordinator(
+                protection: MinutesProtection(notifications: NotificationCenter(), permitsSleepOnly: true),
+                recorder: input, judge: { try await probe.evaluate($0) }, now: { instant })
+            try coordinator.start(destination: editor, mode: .contextual, transcriber: EOFStreamingRecognition(),
+                                  language: "ja")
+            input.addVoice()
+            coordinator.stop()
+            await eventually { coordinator.update(); return !coordinator.snapshot.isFinishing }
+            await eventually {
+                instant += .seconds(1)
+                coordinator.update()
+                return coordinator.snapshot.undeliveredCount == 0
+            }
+
+            XCTAssertEqual(sent.joined(), "会議を始めます。日程については")
+            XCTAssertEqual(coordinator.confirmedMinutes, sent.joined())
+            XCTAssertNil(coordinator.snapshot.draft)
+            XCTAssertFalse(coordinator.snapshot.judgmentFailed, "Nothing is left to recover")
+        }
+    }
+
+    func testLockAfterStopKeepsLateFinalSpeechOutOfTheEditor() async throws {
+        let input = TestCapture()
+        let lock = TestLockProvider()
+        let recognition = ControlledStreamingRecognition(holdAtEOF: true)
+        var sent: [String] = []
+        let editor = MinutesDestination(displayName: "Code", selection: { NSRange(location: 0, length: 0) },
+                                        confirmCaret: { _ in true }, isUserTyping: { false },
+                                        paste: { text, _ in sent.append(text); return true })
+        let coordinator = MinutesCoordinator(
+            protection: MinutesProtection(notifications: NotificationCenter(), lockProvider: lock),
+            recorder: input, judge: { _ in .wait }, now: { .now })
+        try coordinator.start(destination: editor, mode: .contextual, transcriber: recognition, language: "ja")
+        input.addVoice()
+        coordinator.stop()
+        coordinator.update()
+        await recognition.waitUntilHeldAtEOF()
+        XCTAssertTrue(coordinator.snapshot.isFinishing)
+        lock.send(.locked)
+        await recognition.send("日程は", range: 0..<12_000, revision: 1, final: true, through: 12_000)
+        await recognition.releaseEOF()
+        lock.send(.unlocked)
+        for _ in 0..<5 { coordinator.update(); await Task.yield() }
+        XCTAssertTrue(sent.isEmpty)
+        XCTAssertNil(coordinator.confirmedMinutes)
+    }
+
+    func testSentenceConfirmationIsReportedAfterItsTextWasAlreadySent() async throws {
+        for bySilence in [false, true] {
+            let input = TestCapture()
+            let recognition = ControlledStreamingRecognition()
+            var instant = ContinuousClock.now
+            var confirmed: [Range<Int>] = []
+            var judged = false
+            let editor = MinutesDestination(displayName: "Code", selection: { nil }, confirmCaret: { _ in false },
+                                            isUserTyping: { false }, paste: { _, _ in false })
+            let coordinator = MinutesCoordinator(
+                protection: MinutesProtection(notifications: NotificationCenter(), permitsSleepOnly: true),
+                recorder: input, judge: { request in
+                    bySilence ? .wait : .confirm(pieceCount: request.stableCount, leadingBreak: .line)
+                }, now: { instant })
+            coordinator.onReplayEvent = { event in
+                switch event {
+                case let .confirmed(id, range, _):
+                    XCTAssertEqual(id == nil, bySilence)
+                    confirmed.append(range)
+                case .judgmentResolved:
+                    judged = true
+                    XCTAssertEqual(confirmed.isEmpty, bySilence, "Confirmation is reported before the resolution")
+                default: break
+                }
+            }
+            try coordinator.start(destination: editor, mode: .contextual, transcriber: recognition, language: "ja")
+            input.addVoice()
+            coordinator.update()
+            await recognition.waitUntilReceived(16_000)
+            await recognition.send("日程は明日です。", range: 0..<12_000, revision: 1, final: true, through: 12_000)
+            XCTAssertEqual(coordinator.confirmedMinutes, "日程は明日です。", "Sent before the judgment")
+            await eventually { judged }
+            if bySilence {
+                XCTAssertTrue(confirmed.isEmpty)
+                instant += .seconds(4)
+                coordinator.update()
+            }
+            XCTAssertEqual(confirmed, [0..<12_000])
+            XCTAssertEqual(coordinator.confirmedMinutes, "日程は明日です。")
+            coordinator.stop()
+            await eventually { coordinator.update(); return !coordinator.snapshot.isFinishing }
+        }
+    }
+
+    func testShortPauseNoLongerSplitsRecognitionAfterEditorQuits() async throws {
+        let input = TestCapture()
+        let recognition = QuietRotationRecognition()
+        let coordinator = MinutesCoordinator(
+            protection: MinutesProtection(notifications: NotificationCenter(), permitsSleepOnly: true),
+            recorder: input, judge: { _ in .wait }, now: { .now })
+        try coordinator.start(destination: QuitEditor(), mode: .contextual, transcriber: recognition, language: "ja")
+        input.addSamples(Array(repeating: 0.05, count: 24_000)
+                         + Array(repeating: 0, count: 3_200)
+                         + Array(repeating: 0.05, count: 1_600))
+        for _ in 0..<8 { coordinator.update(); await Task.yield() }
+        coordinator.stop()
+        await eventually { coordinator.update(); return !coordinator.snapshot.isFinishing }
+        let finalized = await recognition.finalizedSampleCounts
+        XCTAssertEqual(finalized, [28_800])
+    }
+
+    func testLiveEditorUsesShortPauseWithoutSendingNextWordToOldStream() async throws {
+        let input = TestCapture()
+        let recognition = QuietRotationRecognition(finalizesSpeech: true)
+        let editor = MinutesDestination(displayName: "Code", selection: { nil }, confirmCaret: { _ in false },
+                                        isUserTyping: { false }, paste: { _, _ in false })
+        let coordinator = MinutesCoordinator(
+            protection: MinutesProtection(notifications: NotificationCenter(), permitsSleepOnly: true),
+            recorder: input, judge: { _ in .wait }, now: { .now })
+        try coordinator.start(destination: editor, mode: .contextual, transcriber: recognition, language: "ja")
+        input.addSamples(Array(repeating: 0.05, count: 24_000)
+                         + Array(repeating: 0, count: 3_200)
+                         + Array(repeating: 0.05, count: 1_600))
+        for _ in 0..<8 { coordinator.update(); await Task.yield() }
+        await eventuallyAsync { coordinator.update(); return await recognition.sessionsStarted == 2 }
+        let finalized = await recognition.finalizedSampleCounts
+        XCTAssertEqual(finalized, [27_200])
+        XCTAssertEqual(coordinator.snapshot.undeliveredCount, 1)
+        coordinator.stop()
+        await eventually { coordinator.update(); return !coordinator.snapshot.isFinishing }
+        let consumed = await recognition.consumedSamples
+        XCTAssertEqual(consumed, 28_800)
+    }
+
     func testQuietRotationKeepsMicrophoneAndRebasesNextStreamWithoutLosingAudio() async throws {
         let input = TestCapture()
         let lock = TestLockProvider()
@@ -2433,6 +2619,13 @@ private actor SlowRotationRecognition: MinutesStreamingTranscriber {
         firstClose?.resume()
         firstClose = nil
     }
+}
+
+@MainActor
+private final class QuitEditor: MinutesTextDestination {
+    let displayName = "Code"
+    let isAvailable = false
+    func insert(_ text: String, isAuthorized: @escaping @MainActor () -> Bool) async -> MinutesDeliveryOutcome { .deferred }
 }
 
 private actor QuietRotationRecognition: MinutesStreamingTranscriber {

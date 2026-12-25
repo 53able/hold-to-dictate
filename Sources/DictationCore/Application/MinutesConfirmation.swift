@@ -105,7 +105,9 @@ public struct MinutesConfirmation: Sendable {
     private var revision: Int?
     private var pieces: [Piece] = []
     private var stableCount = 0
-    private var confirmedThrough: Int?
+    /// The sentence boundary can lag the text already sent to a live editor.
+    package private(set) var confirmedThrough: Int?
+    private var publishedCount = 0
     private var unrecognizedAudio: [Range<Int>] = []
     private var previousText: String?
     private let draftByteLimit: Int
@@ -133,7 +135,7 @@ public struct MinutesConfirmation: Sendable {
     }
 
     public var draft: String? {
-        pieces.isEmpty ? nil : TranscriptJoiner.join(pieces.map(\.text))
+        pieces.count == publishedCount ? nil : TranscriptJoiner.join(pieces.dropFirst(publishedCount).map(\.text))
     }
 
     /// Starting a different policy invalidates the decision immediately.
@@ -184,6 +186,9 @@ public struct MinutesConfirmation: Sendable {
 
         let updated = snapshot.dropFirst(confirmedCount)
         let updatedStableCount = max(0, stableCount - confirmedCount)
+        // An editor can only append. Never rewrite a published recognition result.
+        guard updatedStableCount >= publishedCount,
+              updated.starts(with: pieces.prefix(publishedCount)) else { return .invalid }
         if replayCandidateDiagnostics != nil {
             // Previous confirmed text can change only on commit; commit clears the
             // wait continuity below. Piece equality compares ranges and exact UTF-8.
@@ -217,7 +222,10 @@ public struct MinutesConfirmation: Sendable {
     /// prefix can be confirmed. Updates received in flight replace the pending
     /// snapshot and do not spawn additional requests.
     public mutating func beginJudgment() -> Request? {
+        // Once all stable speech is visible, only new stable words or an
+        // explicit retry warrant another boundary decision.
         guard mode == .contextual, inference == nil, stableCount > 0,
+              publishedCount < stableCount || lastJudgedRevision == nil,
               let revision, revision != lastJudgedRevision else { return nil }
 
         let request = Request(revision: revision, pieces: pieces, stableCount: stableCount,
@@ -343,18 +351,45 @@ public struct MinutesConfirmation: Sendable {
         return true
     }
 
+    /// Stream immutable speech while keeping it as context for the sentence judge.
+    /// A later decision can start a new line, but cannot resend or edit that speech.
+    package mutating func publishStableSpeech(enqueue: (String, Range<Int>) -> Bool) -> Bool {
+        guard mode == .contextual, publishedCount < stableCount else { return true }
+        guard publish(through: stableCount, leadingBreak: .line, enqueue: enqueue) else { return false }
+        lastJudgedRevision = nil
+        return true
+    }
+
+    private mutating func publish(
+        through count: Int, leadingBreak: Break?, enqueue: (String, Range<Int>) -> Bool
+    ) -> Bool {
+        guard count > publishedCount else { return true }
+        let range = pieces[publishedCount].audioRange.lowerBound..<pieces[count - 1].audioRange.upperBound
+        let text = TranscriptJoiner.join(pieces[publishedCount..<count].map(\.text))
+        let separator: String
+        if publishedCount > 0 {
+            let previous = pieces[publishedCount - 1].text.trimmingCharacters(in: .whitespacesAndNewlines)
+            separator = TranscriptJoiner.separator(after: previous, before: text)
+        } else {
+            separator = confirmedThrough == nil ? "" : leadingBreak?.rawValue ?? ""
+        }
+        guard enqueue(separator + text, range) else { return false }
+        publishedCount = count
+        return true
+    }
+
     private mutating func queuePrefix(
         _ count: Int, leadingBreak: Break?, enqueue: (String, Range<Int>) -> Bool
     ) -> Bool {
-        let range = pieces[0].audioRange.lowerBound..<pieces[count - 1].audioRange.upperBound
-        let separator = confirmedThrough == nil ? "" : leadingBreak?.rawValue ?? ""
+        guard publish(through: count, leadingBreak: leadingBreak, enqueue: enqueue) else { return false }
         let text = TranscriptJoiner.join(pieces.prefix(count).map(\.text))
-        guard enqueue(separator + text, range) else { return false }
+        let end = pieces[count - 1].audioRange.upperBound
+        publishedCount -= count
         previousText = String(text.suffix(200))
         pieces.removeFirst(count)
         stableCount -= count
-        confirmedThrough = range.upperBound
-        unrecognizedAudio.removeAll { $0.upperBound <= range.upperBound }
+        confirmedThrough = end
+        unrecognizedAudio.removeAll { $0.upperBound <= end }
         return true
     }
 }

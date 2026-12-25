@@ -27,6 +27,21 @@ final class MeetingReplayTests: XCTestCase {
         return (file, asr)
     }
 
+    /// Opt-in measurement at the editor boundary. Never touches the system clipboard.
+    private final class ReplayEditor: MinutesTextDestination {
+        let displayName = "Replay"
+        let isAvailable = true
+        var start: ContinuousClock.Instant?
+        private(set) var received = ""
+
+        func insert(_ text: String, isAuthorized: @escaping @MainActor () -> Bool) async -> MinutesDeliveryOutcome {
+            guard isAuthorized(), let start else { return .deferred }
+            received += text
+            print("meeting editor insert", start.duration(to: .now), "chars", text.count)
+            return .written
+        }
+    }
+
     private enum ReplayError: Error {
         case invalidFixtureOrModel
         case invalidReplayMode(String)
@@ -392,6 +407,7 @@ final class MeetingReplayTests: XCTestCase {
         if let qualityObservations { coordinator.onReplayEvent = qualityObservations.receive }
         let samplesPerMinute = 60 * samplesPerSecond
         var nextReport = samplesPerMinute
+        var firstDraft = true
         var previousConfirmedCount = 0
         var lastConfirmationSample = 0
         var maxSamplesWithoutConfirmation = 0
@@ -406,6 +422,10 @@ final class MeetingReplayTests: XCTestCase {
                let warning = state.warning, warning.reason == .duration {
                 durationWarning = (warning, .now)
             }
+            if firstDraft, state.draft != nil, let started = state.startedAt {
+                firstDraft = false
+                print("meeting first draft", started.duration(to: .now))
+            }
             if state.judgmentFailed && !wasJudgmentFailed { judgmentFailures += 1 }
             wasJudgmentFailed = state.judgmentFailed
             guard state.pendingCount > previousConfirmedCount, let id = capture.id,
@@ -414,7 +434,9 @@ final class MeetingReplayTests: XCTestCase {
             lastConfirmationSample = position
             previousConfirmedCount = state.pendingCount
         }
-        try coordinator.start(mode: mode, transcriber: asr, language: "ja")
+        let editor = environment["HTD_MEETING_EDITOR"] == "1" ? ReplayEditor() : nil
+        try coordinator.start(destination: editor, mode: mode, transcriber: asr, language: "ja")
+        editor?.start = coordinator.snapshot.startedAt
         qualityObservations?.recordingStart = coordinator.snapshot.startedAt
         defer { coordinator.stop() }
         let id = try XCTUnwrap(capture.id)
@@ -450,6 +472,12 @@ final class MeetingReplayTests: XCTestCase {
         let deadline = ContinuousClock.now.advanced(by: .seconds(30))
         while coordinator.snapshot.isFinishing && ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(100))
+        }
+        if let editor {
+            while coordinator.snapshot.undeliveredCount > 0 && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            XCTAssertTrue(editor.received == coordinator.confirmedMinutes, "Editor and in-app text differ")
         }
         let state = coordinator.snapshot
         let recovery = coordinator.recovery()
