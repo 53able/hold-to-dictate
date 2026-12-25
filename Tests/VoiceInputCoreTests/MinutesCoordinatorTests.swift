@@ -1005,9 +1005,17 @@ final class MinutesCoordinatorTests: XCTestCase {
 
     func testDictionaryBlankingOneSentenceLeavesNoEmptyLine() async throws {
         let entries = [DictionaryEntry(wrong: "えっとです。", right: " ")]
-        let texts = ["始めます。えっとです。次に進みます。", "次の議題です。", "以上です。"]
-        let text = try await editorText(texts) { CorrectionRules.apply($0, entries: entries) }
-        XCTAssertEqual(text, "始めます。\n次に進みます。\n次の議題です。\n\n以上です。")
+        // The blanked sentence sits in the middle, at the end and at the start of what is sent.
+        let cases = [(["始めます。えっとです。次に進みます。", "次の議題です。", "以上です。"],
+                      "始めます。\n次に進みます。\n次の議題です。\n\n以上です。"),
+                     (["始めます。えっとです。", "次に進みます。", "以上です。"],
+                      "始めます。\n次に進みます。\n\n以上です。"),
+                     (["えっとです。次に進みます。", "次の議題です。", "以上です。"],
+                      "次に進みます。\n次の議題です。\n\n以上です。")]
+        for (texts, expected) in cases {
+            let text = try await editorText(texts) { CorrectionRules.apply($0, entries: entries) }
+            XCTAssertEqual(text, expected)
+        }
     }
 
     func testLockAfterStopKeepsLateFinalSpeechOutOfTheEditor() async throws {
