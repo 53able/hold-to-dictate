@@ -23,21 +23,44 @@ public enum CorrectionRules {
     /// Replaces every learned `wrong` with its `right`. One left-to-right pass, longest match
     /// first, and replaced text is never re-scanned (no cascading).
     public static func apply(_ text: String, entries: [DictionaryEntry]) -> String {
+        apply(parts: [text], entries: entries)[0]
+    }
+
+    /// Applies the entries to parts that will be joined without a line break, so a `wrong`
+    /// that continues into the next part still matches. The replacement goes to the part
+    /// where the match starts and the count of parts is kept.
+    public static func apply(parts: [String], entries: [DictionaryEntry]) -> [String] {
         let table = entries.filter(isUsable).sorted { $0.wrong.count > $1.wrong.count }
-        guard !table.isEmpty, !text.isEmpty else { return text }
-        let chars = Array(text)
+        guard !table.isEmpty else { return parts }
+        // Per part, so that characters of two parts never merge into one.
+        var chars: [Character] = []
+        var owner: [Int] = []
+        // The space that joining puts between two ASCII words. It is matched but never written:
+        // the caller decides the spacing again from the replaced text.
+        var joint: [Bool] = []
+        for (index, part) in parts.enumerated() {
+            if let last = chars.last, let first = part.first, !last.isWhitespace, !first.isWhitespace,
+               !TranscriptJoiner.separator(after: String(last), before: String(first)).isEmpty {
+                chars.append(" ")
+                owner.append(index)
+                joint.append(true)
+            }
+            chars += part
+            owner += [Int](repeating: index, count: part.count)
+            joint += [Bool](repeating: false, count: part.count)
+        }
         let patterns = table.map { (Array($0.wrong), $0.right) }
-        var out = ""
+        var out = [String](repeating: "", count: parts.count)
         var i = 0
         outer: while i < chars.count {
             for (pattern, right) in patterns where i + pattern.count <= chars.count {
                 if chars[i..<(i + pattern.count)].elementsEqual(pattern) {
-                    out += right
+                    out[owner[i]] += right
                     i += pattern.count
                     continue outer
                 }
             }
-            out.append(chars[i])
+            if !joint[i] { out[owner[i]].append(chars[i]) }
             i += 1
         }
         return out

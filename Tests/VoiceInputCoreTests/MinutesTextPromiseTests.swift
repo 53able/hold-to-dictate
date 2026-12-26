@@ -73,7 +73,7 @@ final class MinutesTextPromiseTests: XCTestCase {
     func testTheDictionaryCorrectsBothTheTypedTextAndTheKeptMinutes() async throws {
         let entries = [DictionaryEntry(wrong: "スカイタイム", right: "スカイダイブ")]
         let session = try await Session.start(self, judge: Session.lineBreaks,
-                                              correct: { CorrectionRules.apply($0, entries: entries) })
+                                              transform: { CorrectionRules.apply(parts: $0, entries: entries) })
 
         try await session.speak(["スカイタイムを始めます。", "次もスカイタイムです。"])
         await session.finish()
@@ -83,11 +83,25 @@ final class MinutesTextPromiseTests: XCTestCase {
         XCTAssertEqual(session.coordinator.confirmedMinutes, expected)
     }
 
+    // docs/usage.md「議事録」2: 同じ行に続く認識結果をまたぐ語も置き換える。
+    func testAPhraseSplitAcrossRecognitionResultsIsCorrected() async throws {
+        let entries = [DictionaryEntry(wrong: "スカイタイム", right: "スカイダイブ")]
+        let session = try await Session.start(self, judge: { request in
+            request.stableCount < 2 ? .wait : .confirm(pieceCount: 2, leadingBreak: .line)
+        }, transform: { CorrectionRules.apply(parts: $0, entries: entries) })
+
+        await session.recognize("今日はスカイ", range: 0..<8_000, revision: 1)
+        await session.recognize("タイムです。", range: 8_000..<16_000, revision: 2)
+        await session.finish()
+
+        XCTAssertEqual(session.editor.text, "今日はスカイダイブです。")
+    }
+
     // docs/usage.md「議事録」2: 置き換えると本文全体が空になる場合は、元の本文のまま入力する。
     func testAPhraseTheDictionaryWouldEraseEntirelyIsTypedUnchanged() async throws {
         let entries = [DictionaryEntry(wrong: "えっとです。", right: " ")]
         let session = try await Session.start(self, judge: Session.lineBreaks,
-                                              correct: { CorrectionRules.apply($0, entries: entries) })
+                                              transform: { CorrectionRules.apply(parts: $0, entries: entries) })
 
         try await session.speak(["えっとです。"])
         await session.finish()
@@ -122,7 +136,7 @@ private struct Session {
     }
 
     static func start(_ test: XCTestCase, judge: @escaping MinutesCoordinator.Judge,
-                      correct: @escaping (String) -> String = { $0 }) async throws -> Session {
+                      transform: @escaping MinutesConfirmation.Transform = { $0 }) async throws -> Session {
         let input = TestCapture()
         let recognition = ControlledStreamingRecognition()
         let editor = Editor()
@@ -137,7 +151,7 @@ private struct Session {
         })
         let coordinator = MinutesCoordinator(
             protection: MinutesProtection(notifications: NotificationCenter(), permitsSleepOnly: true),
-            recorder: input, judge: judge, now: { clock.now }, correct: correct)
+            recorder: input, judge: judge, now: { clock.now }, transform: transform)
         try coordinator.start(destination: destination, mode: .contextual,
                               transcriber: recognition, language: "ja")
         // 発話1秒と無音4秒を取り込み、テストが使う音声の範囲を用意する。
