@@ -114,6 +114,7 @@ public final class MinutesCoordinator {
         }
         let transcriber: any Transcriber
         let language: String?
+        let prepare: MinutesConfirmation.Transform
         let transform: MinutesConfirmation.Transform
         var session: MinutesSession
         var confirmation: MinutesConfirmation
@@ -191,7 +192,9 @@ public final class MinutesCoordinator {
 
         init(destination: (any MinutesTextDestination)?, transcriber: any Transcriber, language: String?,
              mode: MinutesConfirmation.Mode, now: ContinuousClock.Instant,
+             prepare: @escaping MinutesConfirmation.Transform,
              transform: @escaping MinutesConfirmation.Transform) {
+            self.prepare = prepare
             self.transform = transform
             self.destination = destination
             nextDelivery = now
@@ -379,6 +382,7 @@ public final class MinutesCoordinator {
     private let recorder: any MinutesAudioCapturing
     private let judge: Judge?
     private let judgmentPrewarming: (@MainActor (Bool) -> Void)?
+    private let prepare: MinutesConfirmation.Transform
     private let transform: MinutesConfirmation.Transform
     private let activityFactory: ActivityFactory?
     private let now: () -> ContinuousClock.Instant
@@ -403,21 +407,24 @@ public final class MinutesCoordinator {
 
     convenience init(protection: MinutesProtection, judge: Judge?,
                      judgmentPrewarming: (@MainActor (Bool) -> Void)?,
-                     transform: @escaping MinutesConfirmation.Transform = { $0 }) {
+                     prepare: @escaping MinutesConfirmation.Transform = { $0 },
+         transform: @escaping MinutesConfirmation.Transform = { $0 }) {
         self.init(protection: protection, recorder: ContinuousRecorder(), judge: judge,
                   now: { ContinuousClock().now }, automaticUpdates: true,
                   activityFactory: { try SoundAnalysisMinutesVoiceActivity(onUpdate: $0, onFailure: $1) },
-                  judgmentPrewarming: judgmentPrewarming, transform: transform)
+                  judgmentPrewarming: judgmentPrewarming, prepare: prepare, transform: transform)
     }
 
     init(protection: MinutesProtection, recorder: any MinutesAudioCapturing, judge: Judge?,
          now: @escaping () -> ContinuousClock.Instant, automaticUpdates: Bool = false,
          activityFactory: ActivityFactory? = nil, judgmentPrewarming: (@MainActor (Bool) -> Void)? = nil,
+         prepare: @escaping MinutesConfirmation.Transform = { $0 },
          transform: @escaping MinutesConfirmation.Transform = { $0 }) {
         self.protection = protection
         self.recorder = recorder
         self.judge = judge
         self.judgmentPrewarming = judgmentPrewarming
+        self.prepare = prepare
         self.transform = transform
         self.activityFactory = activityFactory
         self.now = now
@@ -475,7 +482,7 @@ public final class MinutesCoordinator {
         guard recognition == nil, judgment == nil,
               run.map({ $0.finished && !hasRecovery($0) }) ?? true else { throw StartError.sessionBusy }
         let created = Run(destination: destination, transcriber: transcriber,
-                          language: language, mode: mode, now: now(), transform: transform)
+                          language: language, mode: mode, now: now(), prepare: prepare, transform: transform)
         if observesReplayCandidateChurn { created.confirmation.observeReplayCandidates() }
         run = created
         do {
@@ -1196,7 +1203,7 @@ public final class MinutesCoordinator {
         switch run.confirmation.mode {
         case .silence:
             var rejected = false
-            run.confirmation.confirmSilence(through: run.frontier, final: final, transform: run.transform) { text, range in
+            run.confirmation.confirmSilence(through: run.frontier, final: final, prepare: run.prepare, transform: run.transform) { text, range in
                 let accepted = run.enqueue(text, range: range)
                 rejected = !accepted
                 return accepted
@@ -1276,7 +1283,7 @@ public final class MinutesCoordinator {
 
     private func confirmContextualByRules(_ run: Run, at time: ContinuousClock.Instant, usePauseRules: Bool = true) {
         guard !run.protected, !run.finished,
-              let accepted = run.confirmation.confirmByRules(usePauseRules: usePauseRules, transform: run.transform,
+              let accepted = run.confirmation.confirmByRules(usePauseRules: usePauseRules, prepare: run.prepare, transform: run.transform,
                                                              enqueue: run.enqueue)
         else { return }
         guard accepted else {
@@ -1367,7 +1374,7 @@ public final class MinutesCoordinator {
             if observesReplayCandidateChurn, let reason = run.confirmation.replayInvalidation(for: decision) {
                 observeReplayInvalidation(reason, id: ticket, for: run, at: returned)
             }
-            let resolution = run.confirmation.resolve(request, decision: decision, transform: run.transform,
+            let resolution = run.confirmation.resolve(request, decision: decision, prepare: run.prepare, transform: run.transform,
                                                       enqueue: run.enqueue)
             if resolution == .queued { observeConfirmation(id: ticket, for: run, at: now()) }
             let outcome: ReplayEvent.JudgmentOutcome
@@ -1435,7 +1442,7 @@ public final class MinutesCoordinator {
         if let end = run.confirmation.confirmedThrough {
             run.pieces.removeAll { $0.audioRange.upperBound <= end }
         }
-        run.session.setDraft(run.confirmation.draft(run.transform))
+        run.session.setDraft(run.confirmation.draft(prepare: run.prepare, run.transform))
     }
 
     private func beginStop(_ run: Run, reason: StopReason, failure: StopFailure? = nil) {
