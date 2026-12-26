@@ -27,7 +27,7 @@ open build/HoldToDictate.app
 | `VoiceInputCore`（`Sources/VoiceInputCore`） | Adapters + UI | `DictationCore`、WhisperKit |
 | `HoldToDictate`（`Sources/HoldToDictate`） | 実行ファイル。`main.swift` のみ | `VoiceInputCore` |
 
-テストは `Tests/VoiceInputCoreTests`（`DictationCore` と `VoiceInputCore` を対象）。
+テストは `Tests/VoiceInputCoreTests`（`DictationCore` と `VoiceInputCore` を対象）。テストは、壊れると利用者に実害が出る約束だけを対象にし、各テストに根拠の文書の節をコメントで示す。実装の内部状態や過去の個別不具合のためのテストは追加しない。
 
 | フォルダ | 役割 | 主な型 |
 |---|---|---|
