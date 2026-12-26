@@ -44,6 +44,123 @@ final class MinutesTextPromiseTests: XCTestCase {
         XCTAssertEqual(session.editor.text, "会議を始めます。\n資料を共有します。\n\n次の議題です。")
     }
 
+    // docs/usage.md「議事録」2: 無音時間で確定するとき、部屋の環境音と短い物音は無音として数える。
+    func testRoomNoiseBetweenSentencesStillCountsAsSilence() async throws {
+        // 実マイクの録音と同じ大きさの環境音。30ミリ秒の物音を1回含む。
+        var noise = (0..<40_000).map { $0.isMultiple(of: 2) ? Float(0.004) : -0.004 }
+        for index in 20_300..<20_780 { noise[index] = 0.012 }
+
+        // 認識器が進み具合を知らせる間隔が変わっても、結果は同じ。
+        for step in [40_000, 8_161, 1_600, 960, 441] {
+            let (typed, audio) = try await typeTwoSentences(between: noise, progressStep: step)
+
+            XCTAssertEqual(typed, "一つ目の報告です。\n\n二つ目の報告です。", "step: \(step)")
+            XCTAssertEqual(audio, noise, "環境音も回収用に残す。step: \(step)")
+        }
+    }
+
+    // docs/usage.md「議事録」2: 部屋の環境音があっても、設定した無音時間で改行と空行を入れる。
+    func testPausesInANoisyRoomBecomeALineBreakAndABlankLine() async throws {
+        let input = TestCapture()
+        let editor = Editor()
+        let clock = FakeTime()
+        let coordinator = MinutesCoordinator(
+            protection: MinutesProtection(notifications: NotificationCenter(), permitsSleepOnly: true),
+            recorder: input, judge: nil, now: { clock.now })
+        try coordinator.start(destination: Self.destination(editor), mode: .silence(.init()),
+                              transcriber: WholeStreamRecognition(["一つ目です。", "二つ目です。", "三つ目です。"]),
+                              language: "ja")
+        let recording = Self.tone(0.05, 16_000) + Self.tone(0.003, 16_000)
+            + Self.tone(0.05, 16_000) + Self.tone(0.003, 40_000)
+            + Self.tone(0.05, 16_000) + Self.tone(0.003, 16_000)
+        for start in stride(from: 0, to: recording.count, by: 1_600) {
+            input.addSamples(Array(recording[start..<min(start + 1_600, recording.count)]))
+            clock.now += .milliseconds(100)
+            // 認識の切り替えが終わるのを待ちながら取り込む。
+            for _ in 0..<3 { coordinator.update(); try await Task.sleep(for: .milliseconds(1)) }
+        }
+        coordinator.stop()
+        await eventually {
+            clock.now += .milliseconds(500)
+            coordinator.update()
+            return !coordinator.snapshot.isFinishing && coordinator.snapshot.undeliveredCount == 0
+        }
+
+        XCTAssertEqual(editor.text, "一つ目です。\n二つ目です。\n\n三つ目です。")
+    }
+
+    private static func tone(_ level: Float, _ count: Int) -> [Float] {
+        (0..<count).map { $0.isMultiple(of: 2) ? level : -level }
+    }
+
+    private static func destination(_ editor: Editor) -> MinutesDestination {
+        MinutesDestination(displayName: "Editor", selection: { NSRange(location: 0, length: 0) },
+                           confirmCaret: { _ in true }, isUserTyping: { false }, paste: { text, allowed in
+            guard allowed() else { return false }
+            editor.text += text
+            return true
+        })
+    }
+
+    // docs/usage.md「議事録」2: 認識できなかった発話は無音として数えない。
+    func testUnrecognizedSpeechBetweenSentencesIsNotSilence() async throws {
+        var speech = [Float](repeating: 0, count: 40_000)
+        for index in 8_000..<32_000 { speech[index] = 0.03 }
+
+        for step in [40_000, 1_600, 441] {
+            let (typed, _) = try await typeTwoSentences(between: speech, progressStep: step)
+
+            XCTAssertEqual(typed, "一つ目の報告です。二つ目の報告です。", "step: \(step)")
+        }
+    }
+
+    /// 1秒の発話2つの間に2.5秒の音を挟む。改行0.8秒、段落2秒の既定値を使う。
+    private func typeTwoSentences(
+        between gap: [Float], progressStep: Int
+    ) async throws -> (typed: String, unrecognized: [Float]) {
+        let input = TestCapture()
+        let recognition = ControlledStreamingRecognition()
+        let editor = Editor()
+        let clock = FakeTime()
+        let destination = MinutesDestination(displayName: "Editor",
+                                             selection: { NSRange(location: 0, length: 0) },
+                                             confirmCaret: { _ in true }, isUserTyping: { false },
+                                             paste: { text, allowed in
+            guard allowed() else { return false }
+            editor.text += text
+            return true
+        })
+        let coordinator = MinutesCoordinator(
+            protection: MinutesProtection(notifications: NotificationCenter(), permitsSleepOnly: true),
+            recorder: input, judge: nil, now: { clock.now })
+        try coordinator.start(destination: Self.destination(editor), mode: .silence(.init()),
+                              transcriber: recognition, language: "ja")
+        let voice = [Float](repeating: 0.05, count: 16_000)
+        let recording = voice + gap + voice
+        for start in stride(from: 0, to: recording.count, by: 8_000) {
+            input.addSamples(Array(recording[start..<min(start + 8_000, recording.count)]))
+            coordinator.update()
+        }
+        await recognition.waitUntilReceived(recording.count)
+        let second = 16_000 + gap.count
+        await recognition.send("一つ目の報告です。", range: 0..<16_000, revision: 1, final: true, through: 16_000)
+        var revision = 2
+        for offset in stride(from: 16_000 + progressStep, to: second, by: progressStep) {
+            await recognition.progress(through: offset, revision: revision)
+            revision += 1
+        }
+        await recognition.progress(through: second, revision: revision)
+        await recognition.send("二つ目の報告です。", range: second..<recording.count, revision: revision + 1,
+                               final: true, through: recording.count)
+        coordinator.stop()
+        await eventually {
+            clock.now += .seconds(1)
+            coordinator.update()
+            return !coordinator.snapshot.isFinishing && coordinator.snapshot.undeliveredCount == 0
+        }
+        return (editor.text, coordinator.recovery()?.audio.flatMap { $0.clip.samples } ?? [])
+    }
+
     // docs/usage.md「議事録」2: 録音を停止した場合も、確定した認識結果を入力する。
     func testStoppingTypesRecognizedSpeechEvenWhileTheJudgmentSaysToWait() async throws {
         let session = try await Session.start(self, judge: { _ in .wait })
@@ -134,6 +251,28 @@ final class MinutesTextPromiseTests: XCTestCase {
 
         XCTAssertEqual(session.editor.text, "えっとです。")
         XCTAssertEqual(session.coordinator.confirmedMinutes, "えっとです。")
+    }
+}
+
+/// Apple SpeechAnalyzer と同じく、入力を閉じたときに全体を1件の認識結果として返す。
+private actor WholeStreamRecognition: MinutesStreamingTranscriber {
+    nonisolated var needsQuietRotation: Bool { true }
+    private var texts: [String]
+
+    init(_ texts: [String]) { self.texts = texts }
+
+    func prepare() async throws {}
+    func transcribe(_ clip: AudioClip, language: String?) async throws -> String { "" }
+
+    func transcribeMinutes(_ input: AsyncStream<AudioClip>, language: String?,
+                           onUpdate: @escaping @MainActor @Sendable (MinutesStreamingUpdate) -> Void) async throws {
+        var samples: [Float] = []
+        for await clip in input { samples += clip.samples }
+        var piece: MinutesConfirmation.Piece?
+        if let first = samples.firstIndex(where: { abs($0) > 0.02 }), !texts.isEmpty {
+            piece = .init(audioRange: first..<samples.count, text: texts.removeFirst())
+        }
+        await onUpdate(.init(piece: piece, isPhraseFinal: piece != nil, revision: 1, processedThrough: samples.count))
     }
 }
 

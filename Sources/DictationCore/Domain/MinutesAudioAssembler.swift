@@ -25,13 +25,17 @@ public struct MinutesAudioAssembler {
     private var firstVoiced: Int?
     private var lastVoiced = 0
     private var voicedFrames = 0
+    private var onset = MinutesAudibleOnset()
     private var quietFrames = 0
 
     // Loosen only the acoustic split point as the 20-second limit approaches.
     // The onset, recovery and semantic confirmation gates remain independent.
-    public static func boundaryThreshold(after samples: Int) -> Float {
+    // Once a clip holds audible speech, room noise after it is a pause.
+    public static func boundaryThreshold(after samples: Int, heardSpeech: Bool = false) -> Float {
         if samples >= 12 * 16_000 { return 0.009 }
-        if samples >= 6 * 16_000 { return 0.005 }
+        if samples >= 6 * 16_000 || heardSpeech {
+            return SpeechGate.audibleRMSThreshold
+        }
         return SpeechGate.silenceRMSThreshold
     }
 
@@ -58,7 +62,8 @@ public struct MinutesAudioAssembler {
             let end = min(scan + Self.frameSize, samples.count)
             guard final || end - scan == Self.frameSize else { break }
             let frame = samples[scan..<end]
-            let threshold = Self.boundaryThreshold(after: scan - (firstVoiced ?? scan))
+            let threshold = Self.boundaryThreshold(after: scan - (firstVoiced ?? scan),
+                                                   heardSpeech: onset.isConfirmed)
             let knownQuiet = confirmedQuietRanges.contains {
                 $0.lowerBound <= origin + scan && $0.upperBound >= origin + end
             }
@@ -70,6 +75,7 @@ public struct MinutesAudioAssembler {
             } else {
                 quietFrames += 1
             }
+            onset.observe(frame)
             scan = end
             if let firstVoiced {
                 // Accept a slightly shorter acoustic pause near capacity.
@@ -84,6 +90,7 @@ public struct MinutesAudioAssembler {
                 // isolated sound still needs a custody check before removal.
                 self.firstVoiced = nil
                 voicedFrames = 0
+                onset = MinutesAudibleOnset()
             }
         }
 
@@ -150,6 +157,7 @@ public struct MinutesAudioAssembler {
         firstVoiced = nil
         lastVoiced = 0
         voicedFrames = 0
+        onset = MinutesAudibleOnset()
         quietFrames = 0
     }
 
