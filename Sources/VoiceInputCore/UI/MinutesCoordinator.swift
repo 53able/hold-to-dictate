@@ -162,12 +162,14 @@ public final class MinutesCoordinator {
         var processingDeadline: ContinuousClock.Instant?
         var retainedAudio: [ContinuousAudioWindow] = []
         private var recoveryBudget = MinutesRecoveryBudget()
+        private var audibleSound = MinutesAudibleSound()
 
         func preserveGaps(_ gaps: [ContinuousAudioWindow], alignedSpeech: [Range<Int>] = []) -> Bool {
             guard recoveryBudget.admit(gaps: gaps.map(\.audioRange), alignedSpeech: alignedSpeech) else { return false }
             retainedAudio.append(contentsOf: gaps)
+            // Recovery keeps the whole gap. Only its audible parts interrupt a pause.
             for gap in gaps {
-                confirmation.recordUnrecognizedAudio(gap.audioRange)
+                audibleSound.observe(gap).forEach { confirmation.recordUnrecognizedAudio($0) }
             }
             return true
         }
@@ -233,6 +235,7 @@ public final class MinutesCoordinator {
         private var firstEnergyOffset: Int?
         private var quietSamples = 0
         private var heardEnergy = false
+        private var onset = MinutesAudibleOnset()
         private var lowEnergyFrames = 0
         private var silentFrames = 0
 
@@ -262,7 +265,12 @@ public final class MinutesCoordinator {
         func shouldRotate(after clip: AudioClip, minimumQuietSamples: Int) -> Bool {
             guard needsQuietRotation else { return false }
             let frameSize = 480
-            let threshold = MinutesAudioAssembler.boundaryThreshold(after: heardEnergy ? submittedThrough - baseOffset : 0)
+            for start in stride(from: 0, to: clip.samples.count, by: frameSize) {
+                onset.observe(clip.samples[start..<min(start + frameSize, clip.samples.count)])
+            }
+            let threshold = MinutesAudioAssembler.boundaryThreshold(
+                after: heardEnergy ? submittedThrough - baseOffset : 0, heardSpeech: onset.isConfirmed
+            )
             func isQuiet(_ range: Range<Int>) -> Bool {
                 let power = clip.samples[range].reduce(Float(0)) { $0 + $1 * $1 } / Float(range.count)
                 return power < threshold * threshold

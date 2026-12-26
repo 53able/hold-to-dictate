@@ -6,6 +6,9 @@ public enum SpeechGate {
     /// A 30 ms frame with RMS below this is treated as silent. Conservative: speech is typically
     /// 0.02-0.1 and quiet room noise 0.001-0.005, so only near-digital silence is skipped.
     public static let silenceRMSThreshold: Float = 0.002
+    /// Room noise measured on a built-in microphone stays below this. A frame at or above it is
+    /// loud enough to be speech. Use it only where missing a very quiet voice loses no audio.
+    public static let audibleRMSThreshold: Float = 0.005
     /// Frame length for the gate (30 ms at 16 kHz).
     static let frameLength = 480
     /// Speech needs at least this many frames (90 ms) above the threshold; one click is not speech.

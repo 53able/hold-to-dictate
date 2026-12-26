@@ -180,6 +180,30 @@ final class MinutesAudioPromiseTests: XCTestCase {
         XCTAssertEqual(output, input)
     }
 
+    // docs/usage.md「議事録」2: 部屋の環境音があっても、間で発話を区切る。小さい声だけの発話も認識に渡す。
+    func testUtterancesAreSplitAtPausesInANoisyRoom() {
+        func utterances(_ parts: [(Float, Int)]) -> Int {
+            var assembler = MinutesAudioAssembler()
+            let samples = parts.flatMap { [Float](repeating: $0.0, count: $0.1) }
+            assembler.append(.init(audioRange: 0..<samples.count, clip: AudioClip(samples: samples)))
+            var count = 0
+            while !assembler.isEmpty {
+                switch assembler.next(final: true) {
+                case .utterance: count += 1
+                case .skipped: break
+                case .waiting, .unresolved: return count
+                }
+            }
+            return count
+        }
+
+        XCTAssertEqual(utterances([(0.05, 16_000), (0.003, 16_000), (0.05, 16_000)]), 2)
+        XCTAssertEqual(utterances([(0, 8_000), (0.004, 16_000), (0, 8_000)]), 1)
+        let clicks = (0..<4).flatMap { _ in [(Float(0.004), 9_600), (Float(0.012), 480)] }
+        XCTAssertEqual(utterances([(0, 8_000)] + clicks + [(0.004, 9_600), (0, 8_000)]), 1,
+                       "打鍵音が混じっても、小さい声を途中で切らない")
+    }
+
     private func makeCoordinator(
         _ capture: TestCapture,
         now: @escaping () -> ContinuousClock.Instant = { .now }
