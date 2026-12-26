@@ -220,6 +220,7 @@ public final class MinutesCoordinator {
         let input: AsyncStream<AudioClip>.Continuation
         let baseOffset: Int
         let needsQuietRotation: Bool
+        private let filtersQuietShortPhrases: Bool
         var submittedThrough: Int
         var processedThrough: Int
         var latestRevision = -1
@@ -227,6 +228,7 @@ public final class MinutesCoordinator {
         var unresolvedAudio: [ContinuousAudioWindow] = []
         var finalizedSpeechRanges: [Range<Int>] = []
         var suppressedRanges: [Range<Int>] = []
+        var discardedPhraseRanges: [Range<Int>] = []
         var inputDeadline: ContinuousClock.Instant?
         var rotating = false
         var cancellingTimedOutRotation = false
@@ -252,10 +254,12 @@ public final class MinutesCoordinator {
             return shortPause || submittedThrough - baseOffset >= 6 * 16_000 ? Self.rotationWindowSize : nil
         }
 
-        init(input: AsyncStream<AudioClip>.Continuation, baseOffset: Int, needsQuietRotation: Bool) {
+        init(input: AsyncStream<AudioClip>.Continuation, baseOffset: Int,
+             transcriber: any MinutesStreamingTranscriber) {
             self.input = input
             self.baseOffset = baseOffset
-            self.needsQuietRotation = needsQuietRotation
+            needsQuietRotation = transcriber.needsQuietRotation
+            filtersQuietShortPhrases = transcriber.filtersQuietShortPhrases
             submittedThrough = baseOffset
             processedThrough = baseOffset
         }
@@ -337,6 +341,27 @@ public final class MinutesCoordinator {
             submittedThrough - (unresolvedAudio.first?.audioRange.lowerBound ?? submittedThrough)
         }
 
+        func shouldDiscardFinalPhrase(_ text: String, in range: Range<Int>) -> Bool {
+            guard filtersQuietShortPhrases, text.lazy.filter({ !$0.isWhitespace && !$0.isPunctuation })
+                .prefix(4).count < 4 else { return false }
+            return !SpeechGate.hasAudibleSpeech(originalAudio(in: range)?.clip.samples ?? [])
+        }
+
+        private func originalAudio(in range: Range<Int>) -> ContinuousAudioWindow? {
+            // The recorder windows form a contiguous tail, shortened as progress advances.
+            guard let first = unresolvedAudio.first, let last = unresolvedAudio.last else { return nil }
+            let available = range.clamped(to: first.audioRange.lowerBound..<last.audioRange.upperBound)
+            guard !available.isEmpty else { return nil }
+            var samples: [Float] = []
+            samples.reserveCapacity(available.count)
+            for window in unresolvedAudio where window.audioRange.overlaps(available) {
+                let overlap = available.clamped(to: window.audioRange)
+                let start = overlap.lowerBound - window.audioRange.lowerBound
+                samples.append(contentsOf: window.clip.samples[start..<(start + overlap.count)])
+            }
+            return ContinuousAudioWindow(audioRange: available, clip: AudioClip(samples: samples))
+        }
+
         func releaseFinalizedAudio(in run: Run) -> Bool {
             let through = min(processedThrough, volatilePiece?.audioRange.lowerBound ?? processedThrough)
             guard let first = unresolvedAudio.first, first.audioRange.lowerBound < through else { return true }
@@ -345,10 +370,19 @@ public final class MinutesCoordinator {
             // the input. Preserve gaps with unaccounted acoustic evidence.
             let releasedRange = first.audioRange.lowerBound..<through
             let coverage = MinutesAudioCoverage.excluding(suppressedRanges, from: finalizedSpeechRanges)
-            let gaps = MinutesAudioCoverage.uncoveredSound(
+            var gaps = MinutesAudioCoverage.uncoveredSound(
                 in: releasedRange, windows: unresolvedAudio, covered: coverage + run.corroboratedAmbience
             )
-            let alignedSpeech = coverage.compactMap { range -> Range<Int>? in
+            // Suppressed phrases remain recoverable even below the usual noise floor.
+            let discarded = discardedPhraseRanges.map { $0.clamped(to: releasedRange) }
+                .filter { !$0.isEmpty }.sorted { $0.lowerBound < $1.lowerBound }
+            for range in discarded {
+                let kept = gaps.map(\.audioRange).sorted { $0.lowerBound < $1.lowerBound }
+                let missing = MinutesAudioCoverage.excluding(kept, from: [range])
+                gaps.append(contentsOf: missing.compactMap { originalAudio(in: $0) })
+            }
+            if !discarded.isEmpty { gaps.sort { $0.audioRange.lowerBound < $1.audioRange.lowerBound } }
+            let alignedSpeech = MinutesAudioCoverage.excluding(discarded, from: coverage).compactMap { range -> Range<Int>? in
                 let overlap = range.clamped(to: releasedRange)
                 return overlap.isEmpty ? nil : overlap
             }
@@ -356,6 +390,7 @@ public final class MinutesCoordinator {
             run.releaseAmbience(through: through)
             finalizedSpeechRanges.removeAll { $0.upperBound <= through }
             suppressedRanges.removeAll { $0.upperBound <= through }
+            discardedPhraseRanges.removeAll { $0.upperBound <= through }
             unresolvedAudio.removeAll { $0.audioRange.upperBound <= through }
             if let first = unresolvedAudio.first, first.audioRange.lowerBound < through {
                 let offset = through - first.audioRange.lowerBound
@@ -745,8 +780,7 @@ public final class MinutesCoordinator {
 
     private func startStreaming(_ transcriber: any MinutesStreamingTranscriber, run: Run, baseOffset: Int = 0) {
         let (clips, input) = AsyncStream<AudioClip>.makeStream(bufferingPolicy: .bufferingOldest(100))
-        let stream = StreamingRun(input: input, baseOffset: baseOffset,
-                                  needsQuietRotation: transcriber.needsQuietRotation)
+        let stream = StreamingRun(input: input, baseOffset: baseOffset, transcriber: transcriber)
         run.stream = stream
         let ticket = UUID()
         let language = run.language
@@ -872,6 +906,7 @@ public final class MinutesCoordinator {
               !stream.cancellingTimedOutRotation,
               protection.state.allowsRecording, update.revision > stream.latestRevision else { return }
         stream.latestRevision = update.revision
+        var shouldReleaseAudio = update.processedThrough != nil
         if let local = update.piece {
             let localRange = local.audioRange
             guard localRange.lowerBound >= 0,
@@ -895,12 +930,18 @@ public final class MinutesCoordinator {
                 stopWithRecovery(run, reason: .recognition, failure: .streamInvalidPiece)
                 return
             }
-            var stable = run.pieces
-            if update.isPhraseFinal { stable.append(piece) }
-            let volatile = update.isPhraseFinal ? nil : piece
-            guard applyStreamCandidate(stable: stable, volatile: volatile, run: run, stream: stream) else { return }
-            if update.isPhraseFinal { stream.finalizedSpeechRanges.append(translated) }
-            restartSilenceWithoutDetector(run)
+            if update.isPhraseFinal, stream.shouldDiscardFinalPhrase(local.text, in: translated) {
+                guard applyStreamCandidate(stable: run.pieces, volatile: nil, run: run, stream: stream) else { return }
+                stream.discardedPhraseRanges.append(translated)
+                shouldReleaseAudio = true
+            } else {
+                var stable = run.pieces
+                if update.isPhraseFinal { stable.append(piece) }
+                let volatile = update.isPhraseFinal ? nil : piece
+                guard applyStreamCandidate(stable: stable, volatile: volatile, run: run, stream: stream) else { return }
+                if update.isPhraseFinal { stream.finalizedSpeechRanges.append(translated) }
+                restartSilenceWithoutDetector(run)
+            }
         } else if update.isPhraseFinal, stream.volatilePiece != nil {
             guard applyStreamCandidate(stable: run.pieces, volatile: nil, run: run, stream: stream) else { return }
         }
@@ -910,6 +951,8 @@ public final class MinutesCoordinator {
                 return
             }
             stream.processedThrough = max(stream.processedThrough, stream.baseOffset + processed)
+        }
+        if shouldReleaseAudio {
             guard stream.releaseFinalizedAudio(in: run) else {
                 stopWithRecovery(run, reason: .recoveryCapacity,
                                  failure: .recoveryAudioLimit)

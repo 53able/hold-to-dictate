@@ -156,11 +156,15 @@ actor DelayedRecognition: Transcriber {
 }
 
 actor ControlledStreamingRecognition: MinutesStreamingTranscriber {
+    nonisolated let filtersQuietShortPhrases: Bool
     private let holdAtEOF: Bool
     private var eof: CheckedContinuation<Void, Never>?
     private var waitingForEOF: CheckedContinuation<Void, Never>?
 
-    init(holdAtEOF: Bool = false) { self.holdAtEOF = holdAtEOF }
+    init(holdAtEOF: Bool = false, filtersQuietShortPhrases: Bool = false) {
+        self.holdAtEOF = holdAtEOF
+        self.filtersQuietShortPhrases = filtersQuietShortPhrases
+    }
 
     private(set) var receivedAudio: [Float] = []
     private var receivedSamples: Int { receivedAudio.count }
