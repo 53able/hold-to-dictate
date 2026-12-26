@@ -122,6 +122,121 @@ final class MinutesTextPromiseTests: XCTestCase {
         }
     }
 
+    func testAmbientShortPhrasesAreNotTypedAndKeepTheirOriginalAudio() async throws {
+        for (phrase, level, incremental) in [
+            ("。", Float(0.001), false), ("い。", 0.0026, false),
+            ("はい。", 0.0026, true), (" あ、い、う。 ", 0.001, true)
+        ] {
+            let samples = Self.tone(level, 3_200)
+            let (coordinator, recognition, editor) = try await startShortPhraseRecording(samples)
+            await recognition.send(phrase, range: 0..<3_200, revision: 1)
+            XCTAssertNotNil(coordinator.snapshot.draft)
+            await recognition.send(phrase, range: 0..<3_200, revision: 2, final: true,
+                                   through: incremental ? 1_203 : 3_200)
+            XCTAssertNil(coordinator.snapshot.draft)
+            if incremental { await recognition.progress(through: 3_200, revision: 3) }
+            await finishShortPhraseRecording(coordinator)
+            XCTAssertNil(coordinator.confirmedMinutes)
+            XCTAssertEqual(editor.text, "")
+            XCTAssertEqual(coordinator.recovery()?.audio.flatMap { $0.clip.samples }, samples)
+        }
+    }
+
+    func testShortPhraseRequiresThreeCompleteAudibleFramesInItsOwnRange() async throws {
+        for count in [960, 1_439, 1_440] {
+            // The phrase crosses a capture window, with louder input outside its range.
+            let start = 1_127
+            let samples = Self.tone(0.05, start) + Self.tone(0.02, count)
+                + Self.tone(0.05, 3_200 - start - count)
+            let (coordinator, recognition, editor) = try await startShortPhraseRecording(samples)
+            await recognition.send("はい。", range: start..<(start + count), revision: 1,
+                                   final: true, through: samples.count)
+            await finishShortPhraseRecording(coordinator)
+            let expected = count == 1_440 ? "はい。" : ""
+            XCTAssertEqual(coordinator.confirmedMinutes ?? "", expected, "count: \(count)")
+            XCTAssertEqual(editor.text, expected, "count: \(count)")
+        }
+    }
+
+    func testShortPhraseWithoutOriginalAudioIsNotTyped() async throws {
+        let (coordinator, recognition, editor) = try await startShortPhraseRecording(Self.tone(0, 3_200))
+        await recognition.progress(through: 3_200, revision: 1)
+        await recognition.send("はい。", range: 0..<3_200, revision: 2, final: true, through: 3_200)
+        await finishShortPhraseRecording(coordinator)
+        XCTAssertNil(coordinator.confirmedMinutes)
+        XCTAssertEqual(editor.text, "")
+        XCTAssertNil(coordinator.recovery())
+    }
+
+    func testQuietLongPhraseAndUnfilteredShortPhraseAreStillTyped() async throws {
+        for (phrase, filter) in [("おはよう。", true), ("はい。", false)] {
+            let (coordinator, recognition, editor) = try await startShortPhraseRecording(
+                Self.tone(0.0026, 3_200), filtering: filter)
+            await recognition.send(phrase, range: 0..<3_200, revision: 1, final: true, through: 3_200)
+            await finishShortPhraseRecording(coordinator)
+            XCTAssertEqual(coordinator.confirmedMinutes, phrase)
+            XCTAssertEqual(editor.text, phrase)
+        }
+    }
+
+    func testQuietShortPhraseAfterStreamRotationKeepsOnlyItsOwnAudio() async throws {
+        let input = TestCapture()
+        let editor = Editor()
+        let clock = FakeTime()
+        let recognition = WholeStreamRecognition(["一つ目の報告です。", "はい。"], filtersQuietShortPhrases: true)
+        let coordinator = MinutesCoordinator(
+            protection: MinutesProtection(notifications: NotificationCenter(), permitsSleepOnly: true),
+            recorder: input, judge: nil, now: { clock.now })
+        try coordinator.start(destination: Self.destination(editor), mode: .silence(.init()),
+                              transcriber: recognition, language: "ja")
+        input.addVoice()
+        coordinator.update()
+        input.addSamples(Self.tone(0, 4_800))
+        coordinator.update()
+        await eventually {
+            clock.now += .milliseconds(100)
+            coordinator.update()
+            return coordinator.snapshot.draft == "一つ目の報告です。"
+        }
+
+        let noise = Self.tone(0.001, 3_200)
+        input.addSamples(noise)
+        clock.now += .milliseconds(200)
+        coordinator.update()
+        await finishShortPhraseRecording(coordinator)
+
+        let sizes = await recognition.inputSizes
+        XCTAssertEqual(sizes, [20_800, 3_200])
+        XCTAssertEqual(coordinator.confirmedMinutes, "一つ目の報告です。")
+        XCTAssertEqual(editor.text, "一つ目の報告です。")
+        XCTAssertEqual(coordinator.recovery()?.audio.map(\.audioRange), [20_800..<24_000])
+        XCTAssertEqual(coordinator.recovery()?.audio.flatMap { $0.clip.samples }, noise)
+    }
+
+    private func startShortPhraseRecording(_ samples: [Float], filtering: Bool = true) async throws
+        -> (MinutesCoordinator, ControlledStreamingRecognition, Editor) {
+        let input = TestCapture()
+        let editor = Editor()
+        let recognition = ControlledStreamingRecognition(filtersQuietShortPhrases: filtering)
+        let coordinator = MinutesCoordinator(
+            protection: MinutesProtection(notifications: NotificationCenter(), permitsSleepOnly: true),
+            recorder: input, judge: nil, now: { ContinuousClock.now })
+        try coordinator.start(destination: Self.destination(editor), mode: .silence(.init()),
+                              transcriber: recognition, language: "ja")
+        input.addSamples(samples)
+        coordinator.update()
+        await recognition.waitUntilReceived(samples.count)
+        return (coordinator, recognition, editor)
+    }
+
+    private func finishShortPhraseRecording(_ coordinator: MinutesCoordinator) async {
+        coordinator.stop()
+        await eventually {
+            coordinator.update()
+            return !coordinator.snapshot.isFinishing && coordinator.snapshot.undeliveredCount == 0
+        }
+    }
+
     private static func tone(_ level: Float, _ count: Int) -> [Float] {
         (0..<count).map { $0.isMultiple(of: 2) ? level : -level }
     }
@@ -290,10 +405,14 @@ final class MinutesTextPromiseTests: XCTestCase {
 /// Apple SpeechAnalyzer と同じく、入力を閉じたときに全体を1件の認識結果として返す。
 private actor WholeStreamRecognition: MinutesStreamingTranscriber {
     nonisolated var needsQuietRotation: Bool { true }
+    nonisolated let filtersQuietShortPhrases: Bool
     private var texts: [String]
     private(set) var inputSizes: [Int] = []
 
-    init(_ texts: [String]) { self.texts = texts }
+    init(_ texts: [String], filtersQuietShortPhrases: Bool = false) {
+        self.texts = texts
+        self.filtersQuietShortPhrases = filtersQuietShortPhrases
+    }
 
     func prepare() async throws {}
     func transcribe(_ clip: AudioClip, language: String?) async throws -> String { "" }
@@ -304,7 +423,9 @@ private actor WholeStreamRecognition: MinutesStreamingTranscriber {
         for await clip in input { samples += clip.samples }
         inputSizes.append(samples.count)
         var piece: MinutesConfirmation.Piece?
-        if let first = samples.firstIndex(where: { abs($0) > 0.02 }), !texts.isEmpty {
+        let firstAudible = samples.firstIndex(where: { abs($0) > 0.02 })
+        let start = filtersQuietShortPhrases && !samples.isEmpty ? 0 : firstAudible
+        if let first = start, !texts.isEmpty {
             piece = .init(audioRange: first..<samples.count, text: texts.removeFirst())
         }
         await onUpdate(.init(piece: piece, isPhraseFinal: piece != nil, revision: 1, processedThrough: samples.count))

@@ -22,6 +22,7 @@ final class AppleSpeechTranscriber: MinutesStreamingTranscriber, MinutesTimedTra
     private var recording: Recording?
 
     nonisolated var needsQuietRotation: Bool { true }
+    nonisolated var filtersQuietShortPhrases: Bool { true }
 
     private static func locale() async throws -> Locale {
         guard SpeechTranscriber.isAvailable,

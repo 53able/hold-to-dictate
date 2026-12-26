@@ -22,6 +22,19 @@ public enum SpeechGate {
         return (sum / Float(samples.count)).squareRoot()
     }
 
+    /// A short recognition result needs evidence from complete audible frames.
+    public static func hasAudibleSpeech(_ samples: [Float]) -> Bool {
+        var active = 0
+        for frame in 0..<(samples.count / frameLength) {
+            let start = frame * frameLength
+            if rms(samples[start..<(start + frameLength)]) >= audibleRMSThreshold {
+                active += 1
+                if active == minimumActiveFrames { return true }
+            }
+        }
+        return false
+    }
+
     /// Judged per 30 ms frame, not over the whole clip: a long hold with only a second of quiet
     /// speech has a tiny whole-clip RMS but still contains speech frames.
     public static func isSilent(_ samples: [Float], threshold: Float = silenceRMSThreshold) -> Bool {

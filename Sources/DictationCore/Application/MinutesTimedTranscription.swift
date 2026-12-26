@@ -50,6 +50,9 @@ public protocol MinutesStreamingTranscriber: Transcriber {
     /// because they do not reliably finalize phrases while input stays open.
     var needsQuietRotation: Bool { get }
 
+    /// Whether final short phrases require acoustic evidence from the original recording.
+    var filtersQuietShortPhrases: Bool { get }
+
     func transcribeMinutes(
         _ input: AsyncStream<AudioClip>, language: String?,
         onUpdate: @escaping @MainActor @Sendable (MinutesStreamingUpdate) -> Void
@@ -58,4 +61,5 @@ public protocol MinutesStreamingTranscriber: Transcriber {
 
 extension MinutesStreamingTranscriber {
     public var needsQuietRotation: Bool { false }
+    public var filtersQuietShortPhrases: Bool { false }
 }
