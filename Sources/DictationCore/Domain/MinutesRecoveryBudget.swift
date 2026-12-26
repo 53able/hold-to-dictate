@@ -2,7 +2,7 @@
 /// Bounded in-flight audio remains available for recovery after stopping.
 public struct MinutesRecoveryBudget {
     static let retainedByteLimit = 96 * 1_024 * 1_024
-    static let unrecognizedSampleLimit = 120 * 16_000
+    public static let unrecognizedSampleLimit = 120 * 16_000
 
     private(set) var retainedSampleCount = 0
     private var unrecognizedSinceAlignment = 0
