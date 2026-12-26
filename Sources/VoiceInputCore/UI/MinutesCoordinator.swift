@@ -408,7 +408,7 @@ public final class MinutesCoordinator {
     convenience init(protection: MinutesProtection, judge: Judge?,
                      judgmentPrewarming: (@MainActor (Bool) -> Void)?,
                      prepare: @escaping MinutesConfirmation.Transform = { $0 },
-         transform: @escaping MinutesConfirmation.Transform = { $0 }) {
+                     transform: @escaping MinutesConfirmation.Transform = { $0 }) {
         self.init(protection: protection, recorder: ContinuousRecorder(), judge: judge,
                   now: { ContinuousClock().now }, automaticUpdates: true,
                   activityFactory: { try SoundAnalysisMinutesVoiceActivity(onUpdate: $0, onFailure: $1) },

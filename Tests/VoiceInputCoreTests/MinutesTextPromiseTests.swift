@@ -110,6 +110,19 @@ final class MinutesTextPromiseTests: XCTestCase {
         XCTAssertEqual(session.editor.text, "はい。")
     }
 
+    // docs/usage.md「議事録」2: フィラーは辞書より先に除き、辞書で全体が空になっても戻さない。
+    func testRemovedFillersStayRemovedWhenTheDictionaryWouldEraseTheRest() async throws {
+        let entries = [DictionaryEntry(wrong: "消す語。", right: " ")]
+        let session = try await Session.start(self, judge: Session.lineBreaks,
+                                              prepare: MinutesController.fillerRemoval { true },
+                                              transform: { CorrectionRules.apply(parts: $0, entries: entries) })
+
+        try await session.speak(["えっと、消す語。"])
+        await session.finish()
+
+        XCTAssertEqual(session.editor.text, "消す語。")
+    }
+
     // docs/usage.md「議事録」2: 置き換えると本文全体が空になる場合は、元の本文のまま入力する。
     func testAPhraseTheDictionaryWouldEraseEntirelyIsTypedUnchanged() async throws {
         let entries = [DictionaryEntry(wrong: "えっとです。", right: " ")]
