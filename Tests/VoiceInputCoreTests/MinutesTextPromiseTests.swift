@@ -89,6 +89,39 @@ final class MinutesTextPromiseTests: XCTestCase {
         XCTAssertEqual(editor.text, "一つ目です。\n二つ目です。\n\n三つ目です。")
     }
 
+    func testContinuousSpeechPastTwentySecondsReachesTheEditorWithoutSplitting() async throws {
+        for seconds in [21, 45] {
+            let input = TestCapture()
+            let editor = Editor()
+            let clock = FakeTime()
+            let recognition = WholeStreamRecognition(["長い報告の末尾です。"])
+            let coordinator = MinutesCoordinator(
+                protection: MinutesProtection(notifications: NotificationCenter(), permitsSleepOnly: true),
+                recorder: input, judge: nil, now: { clock.now })
+            try coordinator.start(destination: Self.destination(editor), mode: .silence(.init()),
+                                  transcriber: recognition, language: "ja")
+            let frame = Self.tone(0.05, 1_600)
+            for _ in 0..<(seconds * 10) {
+                input.addSamples(frame)
+                clock.now += .milliseconds(100)
+                coordinator.update()
+                try await Task.sleep(for: .milliseconds(1))
+                guard coordinator.snapshot.isRecording else {
+                    return XCTFail("Stopped before manual stop: \(String(describing: coordinator.snapshot.stopFailure))")
+                }
+            }
+            coordinator.stop()
+            await eventually {
+                clock.now += .milliseconds(100)
+                coordinator.update()
+                return !coordinator.snapshot.isFinishing && coordinator.snapshot.undeliveredCount == 0
+            }
+            let sizes = await recognition.inputSizes
+            XCTAssertEqual(sizes, [seconds * 16_000])
+            XCTAssertEqual(editor.text, "長い報告の末尾です。")
+        }
+    }
+
     private static func tone(_ level: Float, _ count: Int) -> [Float] {
         (0..<count).map { $0.isMultiple(of: 2) ? level : -level }
     }
@@ -258,6 +291,7 @@ final class MinutesTextPromiseTests: XCTestCase {
 private actor WholeStreamRecognition: MinutesStreamingTranscriber {
     nonisolated var needsQuietRotation: Bool { true }
     private var texts: [String]
+    private(set) var inputSizes: [Int] = []
 
     init(_ texts: [String]) { self.texts = texts }
 
@@ -268,6 +302,7 @@ private actor WholeStreamRecognition: MinutesStreamingTranscriber {
                            onUpdate: @escaping @MainActor @Sendable (MinutesStreamingUpdate) -> Void) async throws {
         var samples: [Float] = []
         for await clip in input { samples += clip.samples }
+        inputSizes.append(samples.count)
         var piece: MinutesConfirmation.Piece?
         if let first = samples.firstIndex(where: { abs($0) > 0.02 }), !texts.isEmpty {
             piece = .init(audioRange: first..<samples.count, text: texts.removeFirst())

@@ -800,11 +800,17 @@ public final class MinutesCoordinator {
         }
         guard let status = recorder.status(id: run.id) else { return }
         let draining = run.stopReason != nil && !status.isRecording
+        // An analyzer that finalizes at acoustic pauses also needs room for
+        // longer uninterrupted speech. Keep the stream intact within the
+        // same time budget as unrecognized audio.
+        let unresolvedLimit = stream.needsQuietRotation
+            ? MinutesRecoveryBudget.unrecognizedSampleLimit
+            : MinutesAudioAssembler.sampleLimit
         // Catch up after a late UI tick. Use 20 ms input near the rotation
         // limit so a boundary can close before the next word is submitted.
         for _ in 0..<10 {
             guard let current = recorder.status(id: run.id) else { break }
-            let room = MinutesAudioAssembler.sampleLimit - stream.unresolvedSampleCount
+            let room = unresolvedLimit - stream.unresolvedSampleCount
             if room <= 0, current.pendingSampleCount > 0 {
                 stopWithRecovery(run, reason: .capacity, failure: .streamUnresolvedLimit)
                 return
