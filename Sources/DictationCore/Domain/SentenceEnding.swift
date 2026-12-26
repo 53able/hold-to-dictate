@@ -20,13 +20,28 @@ package enum SentenceEnding {
         return !["と", "って", "か", "けど", "けれど", "が", "ので"].contains(where: next.hasPrefix)
     }
 
+    /// Words that open a sentence and never continue a polite ending. 「ところで」 and 「最後に」 are
+    /// left out: 「確認しましたところ」 and 「いつでしたか最後に会ったのは」 are single sentences.
+    package static let transitions = ["次に", "次は", "続いて", "続きまして", "それでは", "さて"]
+
     /// Candidate boundaries for the model can include punctuation after an
     /// interjection. Rule-based formatting accepts only clear endings.
     package static func split(_ text: String, includeUncertainEndings: Bool = false) -> [String] {
         var sentences: [String] = []
         var start = text.startIndex
-        for index in text.indices where "。？！?!".contains(text[index]) {
+        for index in text.indices {
             let end = text.index(after: index)
+            guard "。？！?!".contains(text[index]) else {
+                // Recognition can omit the punctuation between 「同じです」 and 「次に」.
+                let rest = text[end...]
+                // 「発表しますか次は」 is one inverted sentence, so more words must follow.
+                if let word = transitions.first(where: rest.hasPrefix),
+                   rest.dropFirst(word.count).contains(where: \.isLetter), isClear(String(text[start..<end]), before: String(rest)) {
+                    sentences.append(text[start..<end].trimmingCharacters(in: .whitespacesAndNewlines))
+                    start = end
+                }
+                continue
+            }
             // A closing mark or more punctuation must not start the next line.
             guard end < text.endIndex, !"。、？！?!…」』）)】］〉》｣”\"".contains(text[end]) else { continue }
             let sentence = text[start..<end].trimmingCharacters(in: .whitespacesAndNewlines)
