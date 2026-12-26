@@ -265,6 +265,22 @@ final class MinutesController {
                                       canRetry: minutes.canRetryJudgment)
     }
 
+    /// Large enough to read several paragraphs. The text stays unselectable: a copy has to go
+    /// through the button, which records what was copied.
+    static func transcriptScrollView(_ confirmed: String) -> NSScrollView {
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 560, height: 360))
+        scroll.hasVerticalScroller = true
+        let text = NSTextView(frame: NSRect(origin: .zero, size: scroll.contentSize))
+        text.autoresizingMask = [.width]
+        text.font = .systemFont(ofSize: NSFont.systemFontSize)
+        text.textContainerInset = NSSize(width: 6, height: 6)
+        text.string = confirmed
+        text.isEditable = false
+        text.isSelectable = false
+        scroll.documentView = text
+        return scroll
+    }
+
     func recover() {
         let snapshot = minutes.snapshot
         guard let display = minutesRecoveryDisplay(for: snapshot), display.isVisible,
@@ -286,15 +302,9 @@ final class MinutesController {
         }
         let transcriptView: NSTextView?
         if let confirmed {
-            let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 380, height: 160))
-            scroll.hasVerticalScroller = true
-            let text = NSTextView(frame: scroll.bounds)
-            text.string = confirmed
-            text.isEditable = false
-            text.isSelectable = false
-            scroll.documentView = text
+            let scroll = Self.transcriptScrollView(confirmed)
             alert.accessoryView = scroll
-            transcriptView = text
+            transcriptView = scroll.documentView as? NSTextView
         } else {
             transcriptView = nil
         }

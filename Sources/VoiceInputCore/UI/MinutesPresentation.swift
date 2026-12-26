@@ -115,6 +115,10 @@ final class MinutesOverlay: NSObject, NSWindowDelegate {
     private var warning: MinutesStopPolicy.Warning?
     private var didPlacePanel = false
     private var isApplyingFrame = false
+    /// The complete draft that `draft` currently shows the end of.
+    private var shownPreview = ""
+    private static let draftLines = 3
+    private static let draftWidth: CGFloat = 355
     var onResponse: ((MinutesStopPolicy.Response, MinutesStopPolicy.Warning) -> Void)?
 
     init(showPanel: @escaping @MainActor (NSPanel) -> Void = { $0.orderFrontRegardless() }) {
@@ -141,8 +145,10 @@ final class MinutesOverlay: NSObject, NSWindowDelegate {
 
         status.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
         status.lineBreakMode = .byTruncatingTail
-        draft.maximumNumberOfLines = 3
-        draft.lineBreakMode = .byTruncatingTail
+        draft.maximumNumberOfLines = Self.draftLines
+        // A truncating line break mode would stop the label from wrapping at all.
+        draft.lineBreakMode = .byWordWrapping
+        draft.cell?.truncatesLastVisibleLine = true
         warningLabel.textColor = .labelColor
         buttons.orientation = .horizontal
         buttons.spacing = 8
@@ -159,7 +165,7 @@ final class MinutesOverlay: NSObject, NSWindowDelegate {
             stack.trailingAnchor.constraint(equalTo: effect.trailingAnchor),
             stack.topAnchor.constraint(equalTo: effect.topAnchor),
             stack.bottomAnchor.constraint(equalTo: effect.bottomAnchor),
-            draft.widthAnchor.constraint(lessThanOrEqualToConstant: 355),
+            draft.widthAnchor.constraint(lessThanOrEqualToConstant: Self.draftWidth),
             activityLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 355),
             warningLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 355)
         ])
@@ -181,11 +187,16 @@ final class MinutesOverlay: NSObject, NSWindowDelegate {
             let message = warning.reason == .inactivity ? "5分間、発話がありません。" : "録音開始または延長から60分が経過しました。"
             warningText = "\(message) あと\(seconds)秒で停止します。"
         }
-        guard !panel.isVisible || status.stringValue != text || draft.stringValue != previewText ||
+        guard !panel.isVisible || status.stringValue != text || shownPreview != previewText ||
                 activityLabel.stringValue != activityText ||
                 warningLabel.stringValue != warningText else { return }
         status.stringValue = text
-        draft.stringValue = previewText
+        if shownPreview != previewText {
+            shownPreview = previewText
+            // The label has a little padding, so fit the text to less than its width.
+            draft.stringValue = Self.draftTail(previewText, lines: Self.draftLines, width: Self.draftWidth - 8,
+                                               font: draft.font ?? .systemFont(ofSize: NSFont.systemFontSize))
+        }
         draft.isHidden = previewText.isEmpty
         activityLabel.stringValue = activityText
         activityLabel.isHidden = activityText.isEmpty
@@ -235,9 +246,42 @@ final class MinutesOverlay: NSObject, NSWindowDelegate {
                       width: width, height: height)
     }
 
+    /// The end of a draft that does not fit, because the latest speech is what the speaker checks.
+    static func draftTail(_ text: String, lines: Int, width: CGFloat, font: NSFont) -> String {
+        func fits(_ candidate: String) -> Bool { lineCount(candidate, width: width, font: font) <= lines }
+        guard !fits(text) else { return text }
+        // No more than a few lines can be shown, so the search starts near the end.
+        let tail = Array(text.suffix(400))
+        var low = 1, high = tail.count
+        while low < high {
+            let middle = (low + high) / 2
+            if fits("…" + String(tail[middle...])) { high = middle } else { low = middle + 1 }
+        }
+        return "…" + String(tail[low...]).trimmingCharacters(in: .whitespaces)
+    }
+
+    private static func lineCount(_ text: String, width: CGFloat, font: NSFont) -> Int {
+        let storage = NSTextStorage(string: text, attributes: [.font: font])
+        let container = NSTextContainer(size: NSSize(width: width, height: .greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        let layout = NSLayoutManager()
+        layout.addTextContainer(container)
+        storage.addLayoutManager(layout)
+        var count = 0
+        var glyph = 0
+        while glyph < layout.numberOfGlyphs {
+            var range = NSRange()
+            layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: &range)
+            glyph = NSMaxRange(range)
+            count += 1
+        }
+        return count
+    }
+
     func hide() {
         setWarning(nil)
         status.stringValue = ""
+        shownPreview = ""
         draft.stringValue = ""
         activityLabel.stringValue = ""
         panel.orderOut(nil)
