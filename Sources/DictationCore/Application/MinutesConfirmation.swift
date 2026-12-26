@@ -55,7 +55,8 @@ public struct MinutesConfirmation: Sendable {
     }
 
     /// Rewrites the sentences of one line, such as the personal dictionary. It returns one text
-    /// per sentence. An empty text drops that sentence from the output.
+    /// per sentence. An empty text drops that sentence from the output, but a transform that
+    /// empties the whole output is ignored and the recognized text is sent.
     public typealias Transform = ([String]) -> [String]
 
     public enum Decision: Sendable {
@@ -153,8 +154,11 @@ public struct MinutesConfirmation: Sendable {
     /// The draft as it would be sent, without the line breaks that are still undecided.
     public func draft(_ transform: Transform) -> String? {
         guard !pieces.isEmpty else { return nil }
+        let originals = pieces.map(\.text)
+        var parts = Self.transformed(originals, by: transform)
+        if parts.allSatisfy(Self.isBlank) { parts = originals }
         var text = ""
-        for part in Self.transformed(pieces.map(\.text), by: transform) where !Self.isBlank(part) {
+        for part in parts where !Self.isBlank(part) {
             text += Self.sameLineSeparator(after: text, before: part) + part
         }
         return text.isEmpty ? nil : text
@@ -448,6 +452,7 @@ public struct MinutesConfirmation: Sendable {
             texts += Self.transformed(units[lineStart..<end].map(\.text), by: transform)
             lineStart = end
         }
+        if texts.allSatisfy(Self.isBlank) { texts = units.map(\.text) }
 
         var text = ""
         var last = previousText
