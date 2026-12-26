@@ -334,6 +334,60 @@ final class MinutesTextPromiseTests: XCTestCase {
         XCTAssertEqual(session.editor.text, "来週リリースします。\n\n次は予算についてです。\n申請は今日までです。")
     }
 
+    // docs/usage.md「議事録」2: 話題が変わると空行を入れ、同じ話題は間が空いても改行だけにする。
+    // 認識結果の分かれ方が違っても、結果は同じ。
+    func testBlankLinesFollowTheTopicHoweverRecognitionSplitsTheSpeech() async throws {
+        let release = "来週のリリースは金曜日を予定しています。"
+        // 次の題目を明言する文は、AI の答えによらず話題の変化とする。それ以外は AI が決める。
+        let cases: [(opening: String, rest: String, judgedNew: Bool, blankLine: Bool)] = [
+            ("次に", "予算について共有します", false, true),
+            ("続いて", "採用の状況を報告します", true, true),
+            ("次に", "エラーの件数を確認します", false, false),
+            ("次に", "変更点についてレビューを依頼します", false, false),
+            ("次に", "結果について報告書を作成します", false, false),
+            ("次に", "障害について報告した担当者に連絡します", false, false),
+            ("それでは", "この件について説明します", false, false),
+        ]
+        for item in cases {
+            try await assertBreaks(after: release, opening: item.opening, rest: item.rest,
+                                   judgedNew: item.judgedNew, blankLine: item.blankLine)
+        }
+    }
+
+    private func assertBreaks(after release: String, opening: String, rest: String,
+                              judgedNew: Bool, blankLine: Bool) async throws {
+        let topic = opening + rest
+        let splits: [[String]] = [
+            ["配布手順は前回と同じです。", "\(topic)。"],
+            ["配布手順は前回と同じです。\(topic)。"],
+            ["配布手順は前回と同じです\(topic)"],
+            // 助詞などで終わる断片は、次の認識結果と同じ文として扱う。
+            ["配布手順は", "前回と同じです。", opening, "\(rest)。"],
+        ]
+        for pieces in splits {
+            let session = try await Session.start(self, judge: { request in
+                try await MinutesJudge.clearSentenceDecision(for: request) { _, sentence in
+                    XCTAssertEqual(MinutesConfirmation.layoutUnits(of: sentence).count, 1, "境界は1つずつ判定する")
+                    return judgedNew && sentence.hasPrefix(topic)
+                } ?? .wait
+            })
+
+            // 1文目の後に3秒の間を置き、残りは間を置かずに続ける。
+            try await session.speak([release])
+            for (index, piece) in pieces.enumerated() {
+                let start = 56_000 + index * 6_000
+                await session.recognize(piece, range: start..<(start + 6_000), revision: index + 2)
+                session.coordinator.update()
+            }
+            await session.finish()
+
+            let end = pieces.last?.hasSuffix("。") == true ? "。" : ""
+            let expected = "\(release)\n配布手順は前回と同じです\(end)\(blankLine ? "\n\n" : "\n")\(topic)\(end)"
+            XCTAssertEqual(session.editor.text, expected, "\(pieces)")
+            XCTAssertEqual(session.coordinator.confirmedMinutes, expected, "\(pieces)")
+        }
+    }
+
     // docs/usage.md「議事録」2: 個人辞書は、入力する本文とアプリ内の本文に適用する。
     func testTheDictionaryCorrectsBothTheTypedTextAndTheKeptMinutes() async throws {
         let entries = [DictionaryEntry(wrong: "スカイタイム", right: "スカイダイブ")]
