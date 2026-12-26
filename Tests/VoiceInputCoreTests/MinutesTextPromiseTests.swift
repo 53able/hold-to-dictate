@@ -97,6 +97,32 @@ final class MinutesTextPromiseTests: XCTestCase {
         XCTAssertEqual(session.editor.text, "今日はスカイダイブです。")
     }
 
+    // docs/usage.md「議事録」2: 明らかなフィラーは除き、短い返答は残す。フィラーだけの文は入力しない。
+    func testFillersAreRemovedAndAFillerOnlyUtteranceIsNotTyped() async throws {
+        let session = try await Session.start(self, judge: Session.lineBreaks,
+                                              prepare: MinutesController.fillerRemoval { true })
+
+        await session.recognize("えっと。", range: 0..<8_000, revision: 1)
+        session.coordinator.update()
+        await session.recognize("えーと、はい。", range: 8_000..<16_000, revision: 2)
+        await session.finish()
+
+        XCTAssertEqual(session.editor.text, "はい。")
+    }
+
+    // docs/usage.md「議事録」2: フィラーは辞書より先に除き、辞書で全体が空になっても戻さない。
+    func testRemovedFillersStayRemovedWhenTheDictionaryWouldEraseTheRest() async throws {
+        let entries = [DictionaryEntry(wrong: "消す語。", right: " ")]
+        let session = try await Session.start(self, judge: Session.lineBreaks,
+                                              prepare: MinutesController.fillerRemoval { true },
+                                              transform: { CorrectionRules.apply(parts: $0, entries: entries) })
+
+        try await session.speak(["えっと、消す語。"])
+        await session.finish()
+
+        XCTAssertEqual(session.editor.text, "消す語。")
+    }
+
     // docs/usage.md「議事録」2: 置き換えると本文全体が空になる場合は、元の本文のまま入力する。
     func testAPhraseTheDictionaryWouldEraseEntirelyIsTypedUnchanged() async throws {
         let entries = [DictionaryEntry(wrong: "えっとです。", right: " ")]
@@ -136,6 +162,7 @@ private struct Session {
     }
 
     static func start(_ test: XCTestCase, judge: @escaping MinutesCoordinator.Judge,
+                      prepare: @escaping MinutesConfirmation.Transform = { $0 },
                       transform: @escaping MinutesConfirmation.Transform = { $0 }) async throws -> Session {
         let input = TestCapture()
         let recognition = ControlledStreamingRecognition()
@@ -151,7 +178,7 @@ private struct Session {
         })
         let coordinator = MinutesCoordinator(
             protection: MinutesProtection(notifications: NotificationCenter(), permitsSleepOnly: true),
-            recorder: input, judge: judge, now: { clock.now }, transform: transform)
+            recorder: input, judge: judge, now: { clock.now }, prepare: prepare, transform: transform)
         try coordinator.start(destination: destination, mode: .contextual,
                               transcriber: recognition, language: "ja")
         // 発話1秒と無音4秒を取り込み、テストが使う音声の範囲を用意する。

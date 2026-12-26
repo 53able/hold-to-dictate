@@ -54,9 +54,10 @@ public struct MinutesConfirmation: Sendable {
         case paragraph = "\n\n"
     }
 
-    /// Rewrites the sentences of one line, such as the personal dictionary. It returns one text
-    /// per sentence. An empty text drops that sentence from the output, but a transform that
-    /// empties the whole output is ignored and the recognized text is sent.
+    /// Rewrites the sentences of one line, such as filler removal (`prepare`) or the personal
+    /// dictionary (`transform`, applied after it). It returns one text
+    /// per sentence. An empty text drops that sentence from the output, but a `transform` that
+    /// empties the whole output is ignored and the prepared text is sent.
     public typealias Transform = ([String]) -> [String]
 
     public enum Decision: Sendable {
@@ -152,9 +153,9 @@ public struct MinutesConfirmation: Sendable {
     public var draft: String? { draft { $0 } }
 
     /// The draft as it would be sent, without the line breaks that are still undecided.
-    public func draft(_ transform: Transform) -> String? {
+    public func draft(prepare: Transform = { $0 }, _ transform: Transform) -> String? {
         guard !pieces.isEmpty else { return nil }
-        let originals = pieces.map(\.text)
+        let originals = Self.transformed(pieces.map(\.text), by: prepare)
         var parts = Self.transformed(originals, by: transform)
         if parts.allSatisfy(Self.isBlank) { parts = originals }
         var text = ""
@@ -269,7 +270,7 @@ public struct MinutesConfirmation: Sendable {
 
     @discardableResult
     public mutating func resolve(
-        _ request: Request, decision: Decision, transform: Transform = { $0 },
+        _ request: Request, decision: Decision, prepare: Transform = { $0 }, transform: Transform = { $0 },
         enqueue: (String, Range<Int>) -> Bool
     ) -> Resolution {
         guard let current = inference, current.request.id == request.id else { return .stale }
@@ -289,7 +290,7 @@ public struct MinutesConfirmation: Sendable {
                 guard internalBreaks.count == unitCount - 1 else { return .stale }
             }
             guard queuePrefix(pieceCount, leadingBreak: leadingBreak, internalBreaks: internalBreaks,
-                              transform: transform, enqueue: enqueue) else {
+                              prepare: prepare, transform: transform, enqueue: enqueue) else {
                 return .queueRejected
             }
             // Once the context changes, any stable suffix may be evaluated.
@@ -343,7 +344,7 @@ public struct MinutesConfirmation: Sendable {
     /// In a normal end-of-stream, stable text can be drained without a pause.
     @discardableResult
     public mutating func confirmSilence(
-        through sampleOffset: Int, final: Bool, transform: Transform = { $0 },
+        through sampleOffset: Int, final: Bool, prepare: Transform = { $0 }, transform: Transform = { $0 },
         enqueue: (String, Range<Int>) -> Bool
     ) -> Int {
         guard case let .silence(settings) = mode else { return 0 }
@@ -366,7 +367,7 @@ public struct MinutesConfirmation: Sendable {
                 hasQuiet(from: $0, through: first.audioRange.lowerBound, minimum: settings.paragraphSamples)
                     ? Break.paragraph : .line
             }
-            guard queuePrefix(count, leadingBreak: leadingBreak, transform: transform, enqueue: enqueue)
+            guard queuePrefix(count, leadingBreak: leadingBreak, prepare: prepare, transform: transform, enqueue: enqueue)
             else { break }
             queued += 1
         }
@@ -376,12 +377,12 @@ public struct MinutesConfirmation: Sendable {
     /// Drain stable speech using punctuation and pause rules when no model
     /// decision can be applied. Invalidate any in-flight request first.
     package mutating func confirmByRules(
-        usePauseRules: Bool = true, transform: Transform = { $0 }, enqueue: (String, Range<Int>) -> Bool
+        usePauseRules: Bool = true, prepare: Transform = { $0 }, transform: Transform = { $0 }, enqueue: (String, Range<Int>) -> Bool
     ) -> Bool? {
         guard mode == .contextual, stableCount > 0 else { return nil }
         inference = nil
         guard queuePrefix(stableCount, leadingBreak: .line, usePauseRules: usePauseRules,
-                          transform: transform, enqueue: enqueue)
+                          prepare: prepare, transform: transform, enqueue: enqueue)
         else { return false }
         lastJudgedRevision = nil
         replayCandidateDiagnostics?.requestUnchanged = false
@@ -413,7 +414,8 @@ public struct MinutesConfirmation: Sendable {
 
     /// The text to send and the break left over when its last sentences were dropped.
     private func formatPrefix(
-        _ count: Int, leadingBreak: Break?, internalBreaks: [Break]?, usePauseRules: Bool, transform: Transform
+        _ count: Int, leadingBreak: Break?, internalBreaks: [Break]?, usePauseRules: Bool,
+        prepare: Transform, transform: Transform
     ) -> (text: String, carriedBreak: Break?) {
         let prefix = pieces.prefix(count)
         // Each sentence with the break in front of it. nil: nothing was sent before it.
@@ -447,12 +449,15 @@ public struct MinutesConfirmation: Sendable {
 
         // Sentences that share a line are transformed together, so a word can continue into the next.
         var texts: [String] = []
+        var prepared: [String] = []
         var lineStart = 0
         for end in units.indices.dropFirst() + [units.count] where end == units.count || units[end].boundary != .sameLine {
-            texts += Self.transformed(units[lineStart..<end].map(\.text), by: transform)
+            let line = Self.transformed(units[lineStart..<end].map(\.text), by: prepare)
+            prepared += line
+            texts += Self.transformed(line, by: transform)
             lineStart = end
         }
-        if texts.allSatisfy(Self.isBlank) { texts = units.map(\.text) }
+        if texts.allSatisfy(Self.isBlank) { texts = prepared }
 
         var text = ""
         var last = previousText
@@ -483,11 +488,11 @@ public struct MinutesConfirmation: Sendable {
 
     private mutating func queuePrefix(
         _ count: Int, leadingBreak: Break?, internalBreaks: [Break]? = nil,
-        usePauseRules: Bool = false, transform: Transform, enqueue: (String, Range<Int>) -> Bool
+        usePauseRules: Bool = false, prepare: Transform, transform: Transform, enqueue: (String, Range<Int>) -> Bool
     ) -> Bool {
         let end = pieces[count - 1].audioRange.upperBound
         let layout = formatPrefix(count, leadingBreak: leadingBreak, internalBreaks: internalBreaks,
-                                  usePauseRules: usePauseRules, transform: transform)
+                                  usePauseRules: usePauseRules, prepare: prepare, transform: transform)
         // Text that a transform emptied sends nothing. Its audio still counts as confirmed.
         if !layout.text.isEmpty {
             guard enqueue(layout.text, pieces[0].audioRange.lowerBound..<end) else { return false }
