@@ -61,32 +61,79 @@ final class MinutesTextPromiseTests: XCTestCase {
 
     // docs/usage.md「議事録」2: 部屋の環境音があっても、設定した無音時間で改行と空行を入れる。
     func testPausesInANoisyRoomBecomeALineBreakAndABlankLine() async throws {
-        let input = TestCapture()
-        let editor = Editor()
-        let clock = FakeTime()
-        let coordinator = MinutesCoordinator(
-            protection: MinutesProtection(notifications: NotificationCenter(), permitsSleepOnly: true),
-            recorder: input, judge: nil, now: { clock.now })
-        try coordinator.start(destination: Self.destination(editor), mode: .silence(.init()),
-                              transcriber: WholeStreamRecognition(["一つ目です。", "二つ目です。", "三つ目です。"]),
-                              language: "ja")
         let recording = Self.tone(0.05, 16_000) + Self.tone(0.003, 16_000)
             + Self.tone(0.05, 16_000) + Self.tone(0.003, 40_000)
             + Self.tone(0.05, 16_000) + Self.tone(0.003, 16_000)
-        for start in stride(from: 0, to: recording.count, by: 1_600) {
-            input.addSamples(Array(recording[start..<min(start + 1_600, recording.count)]))
-            clock.now += .milliseconds(100)
-            // 認識の切り替えが終わるのを待ちながら取り込む。
-            for _ in 0..<3 { coordinator.update(); try await Task.sleep(for: .milliseconds(1)) }
-        }
-        coordinator.stop()
-        await eventually {
-            clock.now += .milliseconds(500)
-            coordinator.update()
-            return !coordinator.snapshot.isFinishing && coordinator.snapshot.undeliveredCount == 0
-        }
 
-        XCTAssertEqual(editor.text, "一つ目です。\n二つ目です。\n\n三つ目です。")
+        let typed = try await typeInSilenceMode(recording, WholeStreamRecognition(["一つ目です。", "二つ目です。", "三つ目です。"]))
+
+        XCTAssertEqual(typed, "一つ目です。\n二つ目です。\n\n三つ目です。")
+    }
+
+    // docs/usage.md「議事録」2: 認識が次の発話の開始を実際より早く返しても、環境音と短い物音のある間を無音として数える。
+    func testEarlyPhraseStartInANoisyRoomStillBreaksTheLine() async throws {
+        // 0.9秒の間に対し、開始が0.22秒早い。早い開始をそのまま使うと改行の0.8秒に届かない。
+        let noise = Self.tone(0.003, 14_400)
+        var knocked = noise
+        for index in 7_200..<7_680 { knocked[index] = 0.012 }
+
+        for gap in [noise, knocked] {
+            let recording = Self.tone(0.05, 16_000) + gap + Self.tone(0.05, 16_000) + Self.tone(0.003, 16_000)
+            let recognition = WholeStreamRecognition(["一つ目です。", "二つ目です。"], startsEarlyBy: 3_520)
+
+            let typed = try await typeInSilenceMode(recording, recognition)
+
+            XCTAssertEqual(typed, "一つ目です。\n二つ目です。", "knock: \(gap == knocked)")
+        }
+    }
+
+    // docs/usage.md「議事録」2: 小さい声だけの発話でも、設定した無音時間で改行する。
+    func testPauseBetweenQuietPhrasesStillBreaksTheLine() async throws {
+        let recording = Self.tone(0.004, 16_000) + Self.tone(0, 14_400)
+            + Self.tone(0.004, 16_000) + Self.tone(0, 16_000)
+        let recognition = WholeStreamRecognition(["一つ目です。", "二つ目です。"],
+                                                 startsEarlyBy: 3_520, audible: 0.003)
+
+        let typed = try await typeInSilenceMode(recording, recognition)
+
+        XCTAssertEqual(typed, "一つ目です。\n二つ目です。")
+    }
+
+    // docs/usage.md「議事録」2: 小さい声の後の物音は無音として数え、短い間に改行を足さない。
+    func testKnockAfterAQuietPhraseDoesNotAddALineBreak() async throws {
+        // 0.5秒の間の後に小さい声で話し、その後に物音が1回入る。
+        let recording = Self.tone(0.05, 16_000) + Self.tone(0, 8_000) + Self.tone(0.004, 16_000)
+            + Self.tone(0, 1_600) + Self.tone(0.012, 480) + Self.tone(0, 16_000)
+        let recognition = WholeStreamRecognition(["一つ目です。", "二つ目です。"], audible: 0.003)
+
+        let typed = try await typeInSilenceMode(recording, recognition)
+
+        XCTAssertEqual(typed, "一つ目です。二つ目です。")
+    }
+
+    // docs/usage.md「議事録」2: 発話の後の短い物音は無音として数え、設定した無音時間で改行する。
+    func testKnocksAfterAPhraseDoNotShortenThePause() async throws {
+        // 実マイクで録れた形。1.1秒の間のうち、0.27秒後と0.45秒後に30ミリ秒の物音が入る。
+        var gap = Self.tone(0.003, 17_600)
+        for start in [4_320, 7_200] {
+            for index in start..<(start + 480) { gap[index] = 0.007 }
+        }
+        let recording = Self.tone(0.05, 16_000) + gap + Self.tone(0.05, 16_000) + Self.tone(0.003, 16_000)
+
+        let typed = try await typeInSilenceMode(recording, WholeStreamRecognition(["一つ目です。", "二つ目です。"]))
+
+        XCTAssertEqual(typed, "一つ目です。\n二つ目です。")
+    }
+
+    // docs/usage.md「議事録」2: 短く途切れた語尾は発話に含め、短い間に改行を足さない。
+    func testShortWordEndingIsNotCountedAsSilence() async throws {
+        // 0.1秒の途切れの後に60ミリ秒の語尾があり、その0.7秒後に次の発話が始まる。
+        let recording = Self.tone(0.05, 16_000) + Self.tone(0, 1_600) + Self.tone(0.05, 960)
+            + Self.tone(0, 11_200) + Self.tone(0.05, 16_000) + Self.tone(0, 16_000)
+
+        let typed = try await typeInSilenceMode(recording, WholeStreamRecognition(["一つ目です。", "二つ目です。"]))
+
+        XCTAssertEqual(typed, "一つ目です。二つ目です。")
     }
 
     func testContinuousSpeechPastTwentySecondsReachesTheEditorWithoutSplitting() async throws {
@@ -239,6 +286,31 @@ final class MinutesTextPromiseTests: XCTestCase {
 
     private static func tone(_ level: Float, _ count: Int) -> [Float] {
         (0..<count).map { $0.isMultiple(of: 2) ? level : -level }
+    }
+
+    /// オーバーレイがオフの議事録に録音を流し、入力先に届いた本文を返す。
+    private func typeInSilenceMode(_ recording: [Float], _ recognition: WholeStreamRecognition) async throws -> String {
+        let input = TestCapture()
+        let editor = Editor()
+        let clock = FakeTime()
+        let coordinator = MinutesCoordinator(
+            protection: MinutesProtection(notifications: NotificationCenter(), permitsSleepOnly: true),
+            recorder: input, judge: nil, now: { clock.now })
+        try coordinator.start(destination: Self.destination(editor), mode: .silence(.init()),
+                              transcriber: recognition, language: "ja")
+        for start in stride(from: 0, to: recording.count, by: 1_600) {
+            input.addSamples(Array(recording[start..<min(start + 1_600, recording.count)]))
+            clock.now += .milliseconds(100)
+            // 認識の切り替えが終わるのを待ちながら取り込む。
+            for _ in 0..<3 { coordinator.update(); try await Task.sleep(for: .milliseconds(1)) }
+        }
+        coordinator.stop()
+        await eventually {
+            clock.now += .milliseconds(500)
+            coordinator.update()
+            return !coordinator.snapshot.isFinishing && coordinator.snapshot.undeliveredCount == 0
+        }
+        return editor.text
     }
 
     private static func destination(_ editor: Editor) -> MinutesDestination {
@@ -461,11 +533,16 @@ private actor WholeStreamRecognition: MinutesStreamingTranscriber {
     nonisolated var needsQuietRotation: Bool { true }
     nonisolated let filtersQuietShortPhrases: Bool
     private var texts: [String]
+    /// Apple SpeechAnalyzer は発話の開始を実際より早く返すことがある。
+    private let startsEarlyBy: Int
+    private let audible: Float
     private(set) var inputSizes: [Int] = []
 
-    init(_ texts: [String], filtersQuietShortPhrases: Bool = false) {
+    init(_ texts: [String], filtersQuietShortPhrases: Bool = false, startsEarlyBy: Int = 0, audible: Float = 0.02) {
         self.texts = texts
         self.filtersQuietShortPhrases = filtersQuietShortPhrases
+        self.startsEarlyBy = startsEarlyBy
+        self.audible = audible
     }
 
     func prepare() async throws {}
@@ -477,7 +554,7 @@ private actor WholeStreamRecognition: MinutesStreamingTranscriber {
         for await clip in input { samples += clip.samples }
         inputSizes.append(samples.count)
         var piece: MinutesConfirmation.Piece?
-        let firstAudible = samples.firstIndex(where: { abs($0) > 0.02 })
+        let firstAudible = samples.firstIndex(where: { abs($0) > audible }).map { max(0, $0 - startsEarlyBy) }
         let start = filtersQuietShortPhrases && !samples.isEmpty ? 0 : firstAudible
         if let first = start, !texts.isEmpty {
             piece = .init(audioRange: first..<samples.count, text: texts.removeFirst())

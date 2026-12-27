@@ -4,6 +4,10 @@ public struct MinutesAudibleOnset {
     private static let bridgeSamples = 4_800
 
     public private(set) var isConfirmed = false
+    /// Where the confirmed sound began, counted from the first observed sample.
+    public private(set) var soundStart: Int?
+    private var observedSamples = 0
+    private var candidateStart = 0
     private var audibleSamples = 0
     private var quietSamples = 0
 
@@ -11,13 +15,39 @@ public struct MinutesAudibleOnset {
 
     public mutating func observe<C: Collection>(_ frame: C) where C.Element == Float {
         guard !isConfirmed else { return }
+        defer { observedSamples += frame.count }
         if SpeechGate.rms(frame) >= SpeechGate.audibleRMSThreshold {
+            if audibleSamples == 0 { candidateStart = observedSamples }
             audibleSamples += frame.count
             quietSamples = 0
             isConfirmed = audibleSamples >= Self.minimumSamples
+            if isConfirmed { soundStart = candidateStart }
         } else {
             quietSamples += frame.count
             if quietSamples > Self.bridgeSamples { audibleSamples = 0 }
+        }
+    }
+}
+
+/// Tracks where speech ended, for pause measurement only. A lone knock or a noise
+/// spike after a phrase does not move the end, while a short word ending does.
+public struct MinutesSpeechEnd {
+    private static let minimumSamples = 1_440 // 90 ms at 16 kHz
+    private static let bridgeSamples = 2_400 // 150 ms, a stop inside a word
+
+    public private(set) var end: Int?
+    private var run: Range<Int>?
+
+    public init() {}
+
+    /// Frames arrive in recording order.
+    public mutating func observe(_ frame: Range<Int>, isLoud: Bool) {
+        guard isLoud else { return }
+        let current = run.flatMap { $0.upperBound == frame.lowerBound ? $0.lowerBound..<frame.upperBound : nil } ?? frame
+        run = current
+        if current.count >= Self.minimumSamples
+            || end.map({ frame.lowerBound - $0 <= Self.bridgeSamples }) == true {
+            end = frame.upperBound
         }
     }
 }
