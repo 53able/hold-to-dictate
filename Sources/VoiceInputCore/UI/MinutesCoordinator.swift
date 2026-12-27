@@ -238,6 +238,7 @@ public final class MinutesCoordinator {
         private var quietSamples = 0
         private var heardEnergy = false
         private var onset = MinutesAudibleOnset()
+        private var speechEnd = MinutesSpeechEnd()
         private var lowEnergyFrames = 0
         private var silentFrames = 0
 
@@ -279,6 +280,11 @@ public final class MinutesCoordinator {
                 let power = clip.samples[range].reduce(Float(0)) { $0 + $1 * $1 } / Float(range.count)
                 return power < threshold * threshold
             }
+            let clipStart = submittedThrough - clip.samples.count
+            for start in stride(from: 0, to: clip.samples.count, by: frameSize) {
+                let frame = start..<min(start + frameSize, clip.samples.count)
+                speechEnd.observe((clipStart + frame.lowerBound)..<(clipStart + frame.upperBound), isLoud: !isQuiet(frame))
+            }
             var trailingQuiet = 0
             var end = clip.samples.count
             while end > 0 {
@@ -302,8 +308,14 @@ public final class MinutesCoordinator {
                 // Apple can assign the whole analyzed clip (including quiet)
                 // to one result. Preserve the raw progress watermark and use
                 // acoustic bounds only for the phrase's pause calculations.
-                if let start = firstEnergyOffset, start < submittedThrough - pause {
-                    speechEnvelope = start..<(submittedThrough - pause)
+                // Room noise can reach the energy threshold, so prefer where sustained audible
+                // sound began. Without one (a lone knock, a very quiet voice), keep the first energy.
+                // Sounds up to 300 ms apart count as one, so a knock just before speech starts it.
+                // Spikes after the phrase delay the rotation but not the measured end.
+                let pauseStart = min(submittedThrough - pause, speechEnd.end ?? .max)
+                let audible = onset.soundStart.map { baseOffset + $0 }.flatMap { $0 < pauseStart ? $0 : nil }
+                if let start = audible ?? firstEnergyOffset, start < pauseStart {
+                    speechEnvelope = start..<pauseStart
                 }
                 return true
             }
